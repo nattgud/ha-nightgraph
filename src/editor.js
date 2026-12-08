@@ -117,11 +117,30 @@ class NightGraphCardEditor extends HTMLElement {
   /** Shape of an entity's attribute value now: is it a list/object, and which keys do its items have? */
   _attrShape(ec) {
     const st = this._hass && ec && ec.entity && this._hass.states[ec.entity];
-    const raw = st && ec.attribute ? parseJsonish(getAttr(st.attributes, ec.attribute)) : undefined;
+    const attrs = st ? st.attributes : null;
+    const plan = attrPlan(attrs, ec || {});
+    const raw = attrs && ec.attribute ? parseJsonish(getAttr(attrs, plan.path)) : undefined;
     const list = raw != null && typeof raw === 'object';
     const items = Array.isArray(raw) ? raw : list ? Object.values(raw) : [];
-    const first = items.find((x) => x && typeof x === 'object' && !Array.isArray(x));
-    return { list, keys: first ? Object.keys(first) : [] };
+    const first = items.map(parseJsonish).find((x) => x && typeof x === 'object' && !Array.isArray(x));
+    return {
+      list,
+      plan,
+      first,
+      keys: first ? Object.keys(first) : [],
+      timeKey: first ? attrTimeKey(first, ec.attribute_time_key) : null,
+      valueKey: first ? attrValueKey(first, plan.valueKey) : null,
+    };
+  }
+
+  /** Options for a row key select: each key with an example value from the first row. */
+  _keyOpts(sh, auto) {
+    const ex = (x) => {
+      if (x != null && typeof x === 'object') return Array.isArray(x) ? 'list' : 'object';
+      const t = String(x);
+      return t.length > 22 ? t.slice(0, 21) + '…' : t;
+    };
+    return [['', auto]].concat(sh.keys.map((k) => [k, `${k} (e.g. ${ex(sh.first[k])})`]));
   }
 
   /** Is the brush turned on (brush: true or brush.enabled)? */
@@ -166,6 +185,15 @@ class NightGraphCardEditor extends HTMLElement {
       // still default: keep config tidy
     } else {
       setPath(this._c, p, v);
+    }
+    if (/^entities\.\d+\.attribute$/.test(p) && el.tagName === 'SELECT') {
+      // a new attribute picked from the list: start its list settings fresh, and plot timed rows over time
+      const ec = this._c.entities[+p.split('.')[1]];
+      delete ec.attribute_list;
+      delete ec.attribute_value_key;
+      delete ec.attribute_time_key;
+      const sh = ec.attribute ? this._attrShape(ec) : null;
+      if (sh && sh.plan.rowPath == null && sh.first && sh.timeKey && sh.valueKey) ec.attribute_list = 'series';
     }
     if (/^entities\.\d+\.(entity|color|name)$/.test(p)) this._updateEntityHeader(+p.split('.')[1]);
     if (t === 'color') {
@@ -302,9 +330,23 @@ class NightGraphCardEditor extends HTMLElement {
           const k = kindOf(a);
           return k ? `${a} (${k})` : a;
         };
+        // lists of rows: offer every numeric value in the rows, e.g. "data[*].sun" (that value on each row)
+        const rowOpts = [];
+        for (const a of all) {
+          const x = parseJsonish(st.attributes[a]);
+          if (!Array.isArray(x)) continue;
+          const first = x.map(parseJsonish).find((r) => r && typeof r === 'object' && !Array.isArray(r));
+          if (!first) continue;
+          const tk = attrTimeKey(first);
+          for (const k of Object.keys(first)) {
+            if (k === tk || looseNumber(first[k]) == null) continue;
+            rowOpts.push([`${a}[*].${/^[\w-]+$/.test(k) ? k : `['${k}']`}`.replace(/\.\[/, '['), `${a} → ${k} on each row${tk ? ' (over time)' : ''}`]);
+          }
+        }
+        if (v && rowOpts.some((o) => o[0] === v)) attrs.splice(attrs.indexOf(v), 1);
         return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}><option value="">State (default)</option>${
           attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(label(a))}</option>`).join('')
-        }</select>${help}</label>`;
+        }${rowOpts.length ? `<optgroup label="Values in each row of a list">${rowOpts.map(([ov, ol]) => `<option value="${esc(ov)}"${ov === v ? ' selected' : ''}>${esc(ol)}</option>`).join('')}</optgroup>` : ''}</select>${help}</label>`;
       }
       default:
         return `<label class="${cls}"><span>${esc(f.l)}</span><input type="text" data-p="${f.p}" data-t="text"${rr} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || '')}">${help}</label>`;
@@ -339,6 +381,20 @@ class NightGraphCardEditor extends HTMLElement {
       if (span === 'rolling') {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
       }
+      html += this._fields([
+        ...(() => {
+          const fut = this._c.show_future;
+          const on = fut != null && fut !== false && fut !== '' && fut !== 0;
+          const isAuto = fut === true || String(fut).trim().toLowerCase() === 'auto';
+          const o = [['', 'Off'], ['auto', 'Auto: as far as values exist'], ['6h', '6 hours ahead'], ['12h', '12 hours ahead'], ['24h', '24 hours ahead'], ['48h', '2 days ahead'], ['7d', '7 days ahead']];
+          if (on && !o.some((x) => x[0] === String(fut))) o.push([String(fut), fut === true ? 'Auto: as far as values exist' : `${fut}${typeof fut === 'number' ? ' h' : ''} ahead`]);
+          return [
+            { p: 'show_future', l: 'Show future values', t: 'select', o, rr: true, if: () => time, h: 'For lists drawn over time, like forecasts and price lists. Sensors themselves stop at now.' },
+            { p: 'show_future', l: 'Time ahead', t: 'text', ph: 'e.g. 36h, 2d', rr: true, if: () => time && on && !isAuto, h: 'Hours, or a duration like 30min, 12h, 2d.' },
+            { p: 'now_line', l: 'Show a "now" line', t: 'bool', if: () => time && on },
+          ];
+        })(),
+      ]);
     }
     if (type !== 'gauge') {
       html += '<div class="h">Data</div>';
@@ -390,9 +446,19 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('axis'), l: 'Y axis', t: 'select', o: OPT.axis, if: () => ['line', 'area', 'bar'].includes(type) },
           { p: P('attribute'), l: 'Data from attribute', t: 'attr', entity: ec.entity, rr: true, h: ec.attribute && this._stats() ? 'Attributes always use history, since long-term statistics have no attributes.' : '' },
           { p: P('attribute'), l: 'Attribute path (advanced)', t: 'text', ph: 'e.g. forecast[0].temperature', rr: true, if: () => !!ec.attribute, h: 'Reach into lists and objects with dots or [index]. [-1] is the last item.' },
-          { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', 'Average of the values'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items'], ['series', 'Plot the list as a time series']], rr: true, if: () => !!ec.attribute && (this._attrShape(ec).list || !!ec.attribute_list) },
-          { p: P('attribute_value_key'), l: 'Value key in each item', t: 'select', o: [['', 'Auto']].concat(this._attrShape(ec).keys.map((k) => [k, k])), if: () => !!ec.attribute && (this._attrShape(ec).keys.length > 0 || !!ec.attribute_value_key) },
-          { p: P('attribute_time_key'), l: 'Time key in each item', t: 'select', o: [['', 'Auto']].concat(this._attrShape(ec).keys.map((k) => [k, k])), if: () => ec.attribute_list === 'series' },
+          ...(() => {
+            if (!ec.attribute) return [];
+            const sh = this._attrShape(ec);
+            const pl = sh.plan;
+            const rows = pl.rowPath != null;
+            const auto = rows && sh.timeKey ? 'Auto: plot each row over time' : 'Average of the values';
+            const series = pl.mode === 'series';
+            return [
+              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows && sh.timeKey ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
+              { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => sh.keys.length > 0 || !!ec.attribute_value_key },
+              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series, h: series && !sh.timeKey && sh.keys.length ? 'No time found in the rows. Pick the key that holds each row\'s time.' : '' },
+            ];
+          })(),
           { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },
           { p: P('aggregate'), l: 'Aggregate', t: 'select', o: [['', 'Same as chart']].concat(OPT.aggregate.slice(1)), if: () => !this._stats() && (sType === 'bar' || type === 'heatmap') },
           { p: P('unit'), l: 'Unit', t: 'text', ph: (st && st.attributes.unit_of_measurement) || '' },

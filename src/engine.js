@@ -686,6 +686,28 @@ class NGChart {
     }
     ctx.restore();
 
+    /* --- "now" marker (only set when the chart shows future values) --- */
+    if (m.nowLine && m.nowLine > x0 && m.nowLine < x1) {
+      const nx = Math.round(X(m.nowLine)) + 0.5;
+      ctx.save();
+      ctx.strokeStyle = rgba(T.sub, 0.7);
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(nx, plot.t);
+      ctx.lineTo(nx, plot.b);
+      ctx.stroke();
+      if (!spark) {
+        ctx.setLineDash([]);
+        ctx.font = this._font(10, 600);
+        ctx.fillStyle = T.sub;
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillText('now', nx + 4, plot.t + 2);
+      }
+      ctx.restore();
+    }
+
     /* --- threshold lines --- */
     if (ths.length && show.thresholds && axes.left.used && !spark) {
       ctx.save();

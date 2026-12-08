@@ -19,6 +19,7 @@ const DEFAULTS = {
   line_width: 2,
   zoom: true,
   zoom_wheel: 'always',
+  now_line: true,
   animate: true,
   click_opens_more_info: true,
   color_by_threshold: false,
@@ -333,6 +334,9 @@ class NightGraphCard extends HTMLElement {
         r = [now - hours * HOUR, now];
       }
     }
+    // optional: reach past now to show future values (forecasts, price lists…)
+    const ahead = this._futureMs(now);
+    if (ahead > 0) r = [r[0], Math.max(r[1], now + ahead)];
     if (this._kind() === 'heatmap') {
       // whole days only
       r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' ? addUnit(sod, 'day') : r[1])];
@@ -392,6 +396,7 @@ class NightGraphCard extends HTMLElement {
       hrs: c.hours_to_show,
       unit,
       start: c.span === 'rolling' ? null : range[0],
+      fut: c.show_future,
       k: this._kind(),
     });
     if (!force && key === this._fetchKey) { this._scheduleRender(); return; }
@@ -430,11 +435,12 @@ class NightGraphCard extends HTMLElement {
         const src = ec.attribute ? hAttr : hPlain;
         const rows = (src && src[ec.entity]) || [];
         let lastAttrs = null;
+        const plan = ec.attribute ? this._plan(ec) : null;
         history[histKey(ec)] = rows.map((e) => {
           // minimal responses only carry attributes on the first row
           if (ec.attribute && (e.a || e.attributes)) lastAttrs = e.a || e.attributes;
           const [t, raw] = historyEntry(e.a || e.attributes || !ec.attribute ? e : { ...e, a: lastAttrs }, ec.attribute);
-          return [t, this._num(ec, raw)];
+          return [t, this._num(ec, raw, plan)];
         }).filter((p) => isFinite(p[0])).sort((a, b) => a[0] - b[0]);
       }
       this._raw.history = history;
@@ -505,19 +511,51 @@ class NightGraphCard extends HTMLElement {
   }
 
   /** Number from a state or attribute value; attributes may be text, lists or objects. */
-  _num(ec, raw) {
-    return ec.attribute ? attrNumber(raw, ec.attribute_list, ec.attribute_value_key) : toNumber(raw);
+  _num(ec, raw, plan) {
+    if (!ec.attribute) return toNumber(raw);
+    const pl = plan || this._plan(ec);
+    return attrNumber(raw, pl.mode, pl.valueKey);
+  }
+
+  /** How this entity reads its attribute (list path, list handling, row keys), from the attribute's shape now. */
+  _plan(ec) {
+    const st = this._hass && this._hass.states[ec.entity];
+    return attrPlan(st ? st.attributes : null, ec);
   }
 
   /** Is this entity's attribute a list drawn as its own time series? */
   _attrSeries(ec) {
-    return !!(ec && ec.attribute && ec.attribute_list === 'series');
+    return !!(ec && ec.attribute && this._plan(ec).mode === 'series');
   }
 
   _attrSeriesPoints(ec) {
     const st = this._hass && this._hass.states[ec.entity];
     if (!st) return [];
-    return attrSeries(getAttr(st.attributes, ec.attribute), ec.attribute_time_key, ec.attribute_value_key);
+    const pl = attrPlan(st.attributes, ec);
+    return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey);
+  }
+
+  /** How far past now the chart reaches (ms): 0 unless show_future is set.
+   *  'auto' (or true) reaches the last future value that exists; a duration ("12h", or hours) is a fixed time ahead. */
+  _futureMs(now) {
+    const c = this._config;
+    const f = c.show_future;
+    if (f == null || f === false || f === '' || f === 0 || !['time', 'sparkline'].includes(this._kind())) return 0;
+    if (f === true || String(f).trim().toLowerCase() === 'auto') {
+      let end = 0;
+      const defBar = c.chart_type === 'bar';
+      for (const ec of c.entities) {
+        if (!this._attrSeries(ec)) continue;
+        const p = this._attrSeriesPoints(ec);
+        if (!p.length) continue;
+        let last = p[p.length - 1][0];
+        // a bar covers its whole interval, so leave room for the last one
+        if ((ec.type === 'bar' || (!ec.type && defBar)) && p.length > 1) last += last - p[p.length - 2][0];
+        end = Math.max(end, last);
+      }
+      return Math.max(0, end - now);
+    }
+    return parseDuration(f) || 0;
   }
 
   _transform(ec, v) {
@@ -540,13 +578,15 @@ class NightGraphCard extends HTMLElement {
       locale: (this._hass.locale && this._hass.locale.language) || this._hass.language || navigator.language,
       opt: c,
       start: range[0],
-      end: c.span === 'rolling' ? now : range[1],
+      end: c.span === 'rolling' ? Math.max(now, range[1]) : range[1],
       series: [],
       donut: c.chart_type === 'donut',
       bucketMs: UNIT_MS[unit] || HOUR,
       bucketUnit: unit === '5minute' || unit === '15minute' || unit === 'hour' ? 'time' : unit === 'week' ? 'day' : unit,
     };
     const defaultType = c.chart_type === 'bar' ? 'bar' : c.chart_type === 'area' ? 'area' : 'line';
+    // a "now" marker, only when the chart shows future values
+    if (c.now_line !== false && this._futureMs(now) > 0) model.nowLine = now;
 
     c.entities.forEach((ec, i) => {
       const info = this._entityInfo(ec, i);
@@ -630,7 +670,13 @@ class NightGraphCard extends HTMLElement {
     } else {
       const raw = this._raw.history[histKey(ec)] || [];
       if (type === 'bar') {
-        pts = aggregateBuckets(raw, makeBuckets(range[0], range[1], unit), this._aggregate(ec), now);
+        // a list drawn as a series may hold future values: fill buckets up to its last interval, not just to now
+        let cut = now;
+        if (raw.length && this._attrSeries(ec)) {
+          const lt = raw[raw.length - 1][0];
+          cut = Math.max(now, lt + (raw.length > 1 ? lt - raw[raw.length - 2][0] : HOUR));
+        }
+        pts = aggregateBuckets(raw, makeBuckets(range[0], range[1], unit), this._aggregate(ec), cut);
       } else {
         pts = raw.slice();
         // extend the last known value to "now" so lines reach the right edge

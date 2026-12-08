@@ -375,7 +375,7 @@ function toNumber(s) {
 /* ----------------------------- attributes ------------------------------ */
 
 // Common key names in lists of objects (forecasts, price lists, ...)
-const ATTR_TIME_KEYS = ['datetime', 'start', 'start_time', 'startsAt', 'starts_at', 'time', 'from', 'date', 'timestamp', 'period_start', 'begin', 'dt', 't', 'x'];
+const ATTR_TIME_KEYS = ['datetime', 'start', 'start_time', 'startsAt', 'starts_at', 'time', 'from', 'date', 'timestamp', 'ts', 'period_start', 'begin', 'dt', 't', 'x'];
 const ATTR_VALUE_KEYS = ['value', 'state', 'price', 'total', 'temperature', 'native_value', 'mean', 'avg', 'average', 'amount', 'level', 'v', 'y', 'val'];
 const ATTR_REDUCERS = ['mean', 'min', 'max', 'sum', 'median', 'first', 'last', 'count'];
 
@@ -387,23 +387,41 @@ function parseJsonish(v) {
   try { return JSON.parse(s); } catch (e) { return v; }
 }
 
+/** Split an attribute path into keys: "a.b", "a[0].b", "a['x y']", "a[].b" ("[]" is the same as "[*]"). */
+function attrTokens(path) {
+  return String(path)
+    .replace(/\[\s*\]/g, '[*]')
+    .replace(/\[([^\]]+)\]/g, (m, k) => '.' + k.trim().replace(/^["']|["']$/g, ''))
+    .split('.')
+    .filter((k) => k !== '');
+}
+
+/** A key that picks one item of a list: a number (negative counts from the end), "first" or "last". */
+function attrIndex(list, k) {
+  let i = k === 'first' ? 0 : k === 'last' ? list.length - 1 : parseInt(k, 10);
+  if (!isFinite(i)) return null;
+  if (i < 0) i += list.length;
+  return i;
+}
+
 /** Read a value inside attributes by path: "a", "a.b", "a[0].b", "a.0.b", "a[-1]" (last), "a.first"/"a.last".
+ *  A word that is not an index on a list ("a[*].b", "a[].b", "a[row].b") means every row: the result is a list.
  *  An attribute whose exact name matches the path wins, so names with dots keep working. */
 function getAttr(attrs, path) {
   if (!attrs || path == null || path === '') return undefined;
   if (Object.prototype.hasOwnProperty.call(attrs, path)) return attrs[path];
-  const keys = String(path)
-    .replace(/\[([^\]]+)\]/g, (m, k) => '.' + k.trim().replace(/^["']|["']$/g, ''))
-    .split('.')
-    .filter((k) => k !== '');
+  const keys = attrTokens(path);
   let cur = attrs;
-  for (const k of keys) {
+  for (let n = 0; n < keys.length; n++) {
+    const k = keys[n];
     cur = parseJsonish(cur);
     if (cur == null) return undefined;
     if (Array.isArray(cur)) {
-      let i = k === 'first' ? 0 : k === 'last' ? cur.length - 1 : parseInt(k, 10);
-      if (!isFinite(i)) return undefined;
-      if (i < 0) i += cur.length;
+      const i = attrIndex(cur, k);
+      if (i == null) {
+        const rest = keys.slice(n + 1).join('.');
+        return cur.map((it) => (rest ? getAttr(parseJsonish(it), rest) : it));
+      }
       cur = cur[i];
     } else if (typeof cur === 'object') {
       cur = cur[k];
@@ -412,6 +430,45 @@ function getAttr(attrs, path) {
     }
   }
   return cur;
+}
+
+/** For a path like "data[*].sun": the list ("data") and the path inside each row ("sun").
+ *  Null when the path picks single values only. */
+function splitRowPath(attrs, path) {
+  if (!attrs || path == null || path === '') return null;
+  if (Object.prototype.hasOwnProperty.call(attrs, path)) return null;
+  const keys = attrTokens(path);
+  let cur = attrs;
+  for (let n = 0; n < keys.length; n++) {
+    cur = parseJsonish(cur);
+    if (cur == null || typeof cur !== 'object') return null;
+    if (Array.isArray(cur)) {
+      const i = attrIndex(cur, keys[n]);
+      if (i == null) return { list: keys.slice(0, n).join('.'), row: keys.slice(n + 1).join('.') };
+      cur = cur[i];
+    } else {
+      cur = cur[keys[n]];
+    }
+  }
+  return null;
+}
+
+/** How an entity reads its attribute: the path to the value or list, how a list is used
+ *  ('' = average, a reducer, or 'series'), and the value / time keys inside each row.
+ *  "list[*].key" plots key for every row over time when the rows carry a time; set attribute_list to change that. */
+function attrPlan(attrs, ec) {
+  const base = { path: ec.attribute, mode: ec.attribute_list || '', valueKey: ec.attribute_value_key, timeKey: ec.attribute_time_key, rowPath: null };
+  const w = splitRowPath(attrs, ec.attribute);
+  if (!w || !w.list) return base;
+  const rows = parseJsonish(getAttr(attrs, w.list));
+  const timed = Array.isArray(rows) && rows.some((r) => attrTimeKey(parseJsonish(r), ec.attribute_time_key));
+  return {
+    path: w.list,
+    mode: ec.attribute_list || (timed ? 'series' : ''),
+    valueKey: ec.attribute_value_key || w.row || undefined,
+    timeKey: ec.attribute_time_key,
+    rowPath: w.row,
+  };
 }
 
 /** A number from any scalar: numbers, numeric text ("21,5", "21.5 °C", "-3"), booleans and on/off-like states. */
@@ -428,7 +485,7 @@ function looseNumber(v) {
 /** The key holding the value in an object: the preferred one, a well-known name, or the first numeric non-time key. */
 function attrValueKey(o, pref) {
   if (!o || typeof o !== 'object') return null;
-  if (pref && pref in o) return pref;
+  if (pref && getAttr(o, pref) !== undefined) return pref;
   for (const k of ATTR_VALUE_KEYS) if (k in o && looseNumber(o[k]) != null) return k;
   for (const k of Object.keys(o)) if (!ATTR_TIME_KEYS.includes(k) && typeof o[k] !== 'object' && looseNumber(o[k]) != null) return k;
   return null;
@@ -436,8 +493,10 @@ function attrValueKey(o, pref) {
 
 function attrTimeKey(o, pref) {
   if (!o || typeof o !== 'object') return null;
-  if (pref && pref in o) return pref;
+  if (pref && getAttr(o, pref) !== undefined) return pref;
   for (const k of ATTR_TIME_KEYS) if (k in o && attrTime(o[k]) != null) return k;
+  // any other key holding a date ("2026-12-08T13:00…") or a Date
+  for (const k of Object.keys(o)) if (o[k] instanceof Date || (typeof o[k] === 'string' && /^\d{4}-\d{2}-\d{2}/.test(o[k].trim()) && attrTime(o[k]) != null)) return k;
   return null;
 }
 
@@ -480,11 +539,11 @@ function attrNumber(raw, how, valueKey) {
       const k = attrValueKey(raw, valueKey);
       return k ? null : Object.values(raw);
     })();
-    if (items === null) return looseNumber(raw[attrValueKey(raw, valueKey)]);
+    if (items === null) return looseNumber(getAttr(raw, attrValueKey(raw, valueKey)));
     if (how === 'count') return items.length;
     const vals = [];
     for (const it of items) {
-      const v = it != null && typeof it === 'object' ? (Array.isArray(it) ? looseNumber(it[1]) : looseNumber(it[attrValueKey(it, valueKey)])) : looseNumber(it);
+      const v = it != null && typeof it === 'object' ? (Array.isArray(it) ? looseNumber(it[1]) : looseNumber(getAttr(it, attrValueKey(it, valueKey)))) : looseNumber(it);
       if (v != null) vals.push(v);
     }
     if (!vals.length) return how && how !== 'mean' ? null : items.length;
@@ -506,17 +565,18 @@ function attrSeries(raw, timeKey, valueKey) {
     else items = Object.entries(raw).map(([k, v]) => [k, v]);
   }
   const out = [];
-  for (const it of items) {
+  for (let it of items) {
     let t = null;
     let v = null;
     if (Array.isArray(it)) {
       t = attrTime(it[0]);
       v = attrNumber(it[1], 'first', valueKey);
     } else if (it && typeof it === 'object') {
+      it = parseJsonish(it);
       const tk = attrTimeKey(it, timeKey);
       const vk = attrValueKey(it, valueKey);
-      t = tk ? attrTime(it[tk]) : null;
-      v = vk ? looseNumber(it[vk]) : null;
+      t = tk ? attrTime(getAttr(it, tk)) : null;
+      v = vk ? looseNumber(getAttr(it, vk)) : null;
     }
     if (t != null) out.push([t, v]);
   }
