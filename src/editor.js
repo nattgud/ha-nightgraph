@@ -133,6 +133,22 @@ class NightGraphCardEditor extends HTMLElement {
     };
   }
 
+  /** A short preview of the points a list attribute gives: count and the first few. */
+  _attrPreview(ec, pl) {
+    const st = this._hass && this._hass.states[ec.entity];
+    if (!st) return '';
+    const raw = getAttr(st.attributes, pl.path);
+    const sp = rowSpacing(ec.attribute_interval);
+    const pts = pl.mode === 'custom'
+      ? attrCustomSeries(raw, ec.row_time, ec.row_value || pl.rowPath || '', sp)
+      : attrSeries(raw, pl.timeKey, pl.valueKey, sp);
+    if (!pts.length) return '<p class="hint">Preview: no points. Check the time of each row.</p>';
+    const L = (this._hass.locale && this._hass.locale.language) || undefined;
+    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
+    return `<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
+  }
+
   /** Options for a row key select: each key with an example value from the first row. */
   _keyOpts(sh, auto) {
     const ex = (x) => {
@@ -253,6 +269,15 @@ class NightGraphCardEditor extends HTMLElement {
     const ents = (c.entities = c.entities || []);
     switch (act) {
       case 'tab': this._tab = el.dataset.v; this._render(); return;
+      case 'ins': {
+        e.preventDefault();
+        const inp = this.shadowRoot.querySelector(`input[data-p="${el.dataset.p}"]`);
+        if (!inp) return;
+        const cur = inp.value.trim();
+        inp.value = cur ? `${cur} ${el.dataset.v}` : el.dataset.v;
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+      }
       case 'type':
         c.chart_type = el.dataset.v;
         this._emit();
@@ -336,6 +361,12 @@ class NightGraphCardEditor extends HTMLElement {
     const cls = f.full ? 'f full' : 'f';
     const help = f.h ? `<small>${esc(f.h)}</small>` : '';
     switch (f.t) {
+      case 'html':
+        return `<div class="f full">${f.html || ''}</div>`;
+      case 'expr':
+        // text field with chips that add a row key (or variable) to it
+        return `<label class="f full"><span>${esc(f.l)}</span><input type="text" data-p="${f.p}" data-t="text" data-rr="1" value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || '')}" spellcheck="false" style="font-family:monospace">${help}</label>${
+          (f.toks || []).length ? `<div class="chips full">${f.toks.map((k) => `<button class="chip" data-act="ins" data-p="${f.p}" data-v="${esc(k)}">${esc(k)}</button>`).join('')}</div>` : ''}`;
       case 'bool':
         return `<label class="sw${f.full ? ' full' : ''}"><input type="checkbox" data-p="${f.p}" data-t="bool"${rr}${v ? ' checked' : ''}><i></i>${esc(f.l)}</label>`;
       case 'select':
@@ -493,11 +524,17 @@ class NightGraphCardEditor extends HTMLElement {
             const rows = pl.rowPath != null;
             const auto = rows ? 'Auto: plot each row over time' : 'Average of the values';
             const series = pl.mode === 'series';
+            const custom = pl.mode === 'custom';
+            const ident = (k) => (/^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k) ? k : `row['${k.replace(/'/g, "\\'")}']`);
+            const keyToks = sh.keys.map(ident);
             return [
-              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
-              { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => sh.keys.length > 0 || !!ec.attribute_value_key },
-              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series, h: series && !sh.timeKey ? 'No time found in the rows, so they are laid out from now: one row per interval below. Pick a key here if one holds the time.' : '' },
-              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => series && !sh.timeKey, h: 'The first row is the current hour (or interval). E.g. 15min, 1h, 1d.' },
+              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['custom', 'Custom: choose time and value yourself'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
+              { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => !custom && (sh.keys.length > 0 || !!ec.attribute_value_key) },
+              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series && !custom, h: series && !sh.timeKey ? 'No time found in the rows, so they are laid out from now: one row per interval below. Pick a key here if one holds the time.' : '' },
+              { p: P('row_value'), l: 'Value of each row', t: 'expr', toks: keyToks, ph: `auto (${pl.rowPath || sh.valueKey || 'value'})`, if: () => custom, h: 'A key from the row, or math with keys, e.g. sun / 1000 or (price + fee) * 1.25.' },
+              { p: P('row_time'), l: 'Time of each row', t: 'expr', toks: keyToks.concat(['i', 'today', 'start', 'HOUR', 'DAY']), ph: sh.timeKey ? `auto (${sh.timeKey})` : 'auto: one row per interval from now', if: () => custom, h: "A key holding a date, or build one: date + ' ' + hour + ':00', today + hour * HOUR, start + i * HOUR. (i = row number, today = midnight, start = this hour.)" },
+              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => (series && !sh.timeKey) || (custom && !sh.timeKey && !ec.row_time), h: 'The first row is the current hour (or interval). E.g. 15min, 1h, 1d.' },
+              { t: 'html', p: '', if: () => series || custom, html: this._attrPreview(ec, pl) },
             ];
           })(),
           { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },

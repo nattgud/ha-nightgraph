@@ -179,8 +179,9 @@ entities:
 | `type` | `line`, `area` or `bar`, to mix types in one chart |
 | `axis` | `left`, `right`, or any name for an extra axis, e.g. `power`. Entities with the same name share that axis. See [Several Y axes](#several-y-axes) |
 | `attribute` | Chart an attribute instead of the state, e.g. `current_temperature` on a climate entity. Paths into lists and objects work too, see [Attributes](#attributes). Attributes are always read from the history, also when the chart uses statistics |
-| `attribute_list` | How a list or object attribute becomes a value: `mean` (default), `min`, `max`, `sum`, `median`, `first`, `last`, `count`, or `series`. With `series`, the whole list is drawn as a time series. Each item needs a time and a value, for example a price list or a weather forecast. Use `show_future` to see the points after now |
+| `attribute_list` | How a list or object attribute becomes a value: `mean` (default), `min`, `max`, `sum`, `median`, `first`, `last`, `count`, `series`, or `custom` (you choose each row's time and value, see [Custom rows](#custom-rows)). With `series`, the whole list is drawn as a time series. Each item needs a time and a value, for example a price list or a weather forecast. Use `show_future` to see the points after now |
 | `attribute_value_key` | Which key in each list item to use as the value, e.g. `temperature`. Detected automatically when left out (`value`, `price`, `temperature`, `state`… or the first numeric key) |
+| `row_time` / `row_value` | With `attribute_list: custom`: what each row's time and value are. Use a key, or an expression built from keys. See [Custom rows](#custom-rows) |
 | `attribute_interval` | Time between rows when the rows have no time of their own. The first row is the current hour (or interval), the next one is one interval later, and so on. Default `1h`; e.g. `15min`, `1d` |
 | `attribute_time_key` | Which key in each list item holds the time in `series` mode, e.g. `datetime`. Detected automatically when left out (`datetime`, `start`, `time`, `timestamp`…) |
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
@@ -228,6 +229,35 @@ entities:
     attribute: today
     attribute_list: max            # highest price in the list
 ```
+
+### Custom rows
+
+When a list's rows don't fit the automatic reading, set `attribute_list: custom`. You then choose each row's time and value yourself:
+
+- **`row_value`** is a key from the row, or math with keys, e.g. `sun / 1000` or `(price + fee) * 1.25`. A key that isn't a plain name is written as `row['cloud cover']`.
+- **`row_time`** is a key that holds a date or timestamp, or a time built from keys, e.g. `date + 'T' + hour + ':00'`. These are also available:
+
+  | Name | Meaning |
+  |---|---|
+  | `i` | The row number (0, 1, 2…) |
+  | `today` | Midnight today |
+  | `start` | Start of the current hour (or `attribute_interval`) |
+  | `now` | The time now |
+  | `MIN`, `HOUR`, `DAY` | Durations in ms, e.g. `today + hour * HOUR` |
+
+Leave a field empty to keep the automatic choice. A `{key: value}` object is read as rows with `key` and `value`.
+
+The visual editor has buttons for every key in the rows. A preview below the fields shows the first points, so you can see right away whether the times and values come out right.
+
+```yaml
+- entity: sensor.solar_forecast
+  attribute: hourly
+  attribute_list: custom
+  row_time: "date + 'T' + hour + ':00'"
+  row_value: "sun * (1 - row['cloud cover'] / 100)"
+```
+
+The expressions are JavaScript and run in your browser, like the rest of the card.
 
 ### Several Y axes
 

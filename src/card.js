@@ -525,23 +525,23 @@ class NightGraphCard extends HTMLElement {
 
   /** Is this entity's attribute a list drawn as its own time series? */
   _attrSeries(ec) {
-    return !!(ec && ec.attribute && this._plan(ec).mode === 'series');
+    if (!(ec && ec.attribute)) return false;
+    const mode = this._plan(ec).mode;
+    return mode === 'series' || mode === 'custom';
   }
 
   _attrSeriesPoints(ec) {
     const st = this._hass && this._hass.states[ec.entity];
     if (!st) return [];
     const pl = attrPlan(st.attributes, ec);
+    if (pl.mode === 'custom') {
+      return attrCustomSeries(getAttr(st.attributes, pl.path), ec.row_time, ec.row_value || (pl.rowPath ? pl.rowPath : ''), this._rowSpacing(ec));
+    }
     return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey, this._rowSpacing(ec));
   }
 
-  /** Where rows without a time go: the first at the start of the current interval, then one per interval (default 1 h). */
   _rowSpacing(ec) {
-    const step = parseDuration(ec.attribute_interval) || HOUR;
-    const now = Date.now();
-    const sod = startOfDay(now);
-    const start = step >= DAY ? startOfDay(now) : sod + Math.floor((now - sod) / step) * step;
-    return { start, step };
+    return rowSpacing(ec.attribute_interval);
   }
 
   /** How far past now the chart reaches (ms): 0 unless show_future is set.
@@ -860,7 +860,16 @@ class NightGraphCard extends HTMLElement {
   }
 }
 
-function histKey(ec) { return ec.entity + (ec.attribute ? '|' + ec.attribute : ''); }
+function histKey(ec) {
+  let k = ec.entity + (ec.attribute ? '|' + ec.attribute : '');
+  // two entries may read the same attribute in different ways
+  if (ec.attribute) {
+    const extra = ['attribute_list', 'attribute_value_key', 'attribute_time_key', 'attribute_interval', 'row_time', 'row_value']
+      .filter((x) => ec[x] != null && ec[x] !== '').map((x) => `${x}=${ec[x]}`);
+    if (extra.length) k += '|' + extra.join('|');
+  }
+  return k;
+}
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));

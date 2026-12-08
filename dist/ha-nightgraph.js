@@ -1,7 +1,7 @@
-/*! NightGraph v1.6.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.7.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.6.0';
+const NG_VERSION = '1.7.0';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -512,8 +512,11 @@ function attrTime(v) {
   if (v == null || v === '') return null;
   if (v instanceof Date) return isFinite(v.getTime()) ? v.getTime() : null;
   if (typeof v === 'number') return isFinite(v) ? (Math.abs(v) < 1e11 ? v * 1000 : v) : null;
-  const s = String(v).trim();
+  let s = String(v).trim();
   if (/^-?\d+(\.\d+)?$/.test(s)) return attrTime(+s);
+  // "2026-12-08 6:00" / "2026-12-08T6:00": a space or a one-digit hour trips up some browsers
+  s = s.replace(/^(\d{4}-\d{2}-\d{2})[T ](\d)(?=:)/, '$1T0$2').replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:)/, '$1T$2');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) s += 'T00:00'; // a plain date is local midnight, not UTC
   const t = Date.parse(s);
   return isFinite(t) ? t : null;
 }
@@ -601,6 +604,84 @@ function attrSeries(raw, timeKey, valueKey, spacing) {
       out.push([spacing.start + i * spacing.step, v]);
     });
   }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
+/** Where list rows without a time go: the first at the start of the current interval, then one per interval (default 1 h). */
+function rowSpacing(interval) {
+  const step = parseDuration(interval) || HOUR;
+  const now = Date.now();
+  const sod = startOfDay(now);
+  return { start: step >= DAY ? sod : sod + Math.floor((now - sod) / step) * step, step };
+}
+
+/* ---- custom rows: the user's own time and value per row (attribute_list: custom) ---- */
+
+const ROW_EXPR_CACHE = new Map();
+const ROW_EXPR_WARNED = new Set();
+const JS_RESERVED = new Set(('break case catch class const continue debugger default delete do else enum export extends false finally for function if '
+  + 'import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface '
+  + 'package private protected public await arguments eval undefined NaN Infinity').split(' '));
+
+/** Evaluate a row expression ("sun", "sun / 1000", "date + ' ' + hour + ':00'") with the row's keys as variables.
+ *  Also available: row, i (row number), rows, now, start (this interval), today, MIN, HOUR, DAY.
+ *  Returns undefined when the expression fails. */
+function rowExpr(expr, row, vars) {
+  const obj = row != null && typeof row === 'object' && !Array.isArray(row) ? row : {};
+  const own = Object.keys(obj).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k) && !(k in vars));
+  const names = Object.keys(vars).concat(own);
+  const sig = expr + '\u0000' + names.join(',');
+  let fn = ROW_EXPR_CACHE.get(sig);
+  if (fn === undefined) {
+    try {
+      // eslint-disable-next-line no-new-func
+      fn = new Function(...names, `return (${expr});`);
+    } catch (e) {
+      fn = null;
+      if (!ROW_EXPR_WARNED.has(expr)) { ROW_EXPR_WARNED.add(expr); console.warn('nightgraph-card: cannot read expression', expr, e.message); }
+    }
+    if (ROW_EXPR_CACHE.size > 500) ROW_EXPR_CACHE.clear();
+    ROW_EXPR_CACHE.set(sig, fn);
+  }
+  if (!fn) return undefined;
+  try {
+    return fn(...Object.keys(vars).map((k) => vars[k]), ...own.map((k) => obj[k]));
+  } catch (e) {
+    return undefined;
+  }
+}
+
+/** A list attribute drawn with the user's own time and value per row.
+ *  timeExpr / valueExpr empty mean automatic (a known key; rows without time are laid out by `spacing`). */
+function attrCustomSeries(raw, timeExpr, valueExpr, spacing) {
+  raw = parseJsonish(raw);
+  if (raw == null || typeof raw !== 'object') return [];
+  // a {key: value} object becomes rows of {key, value}
+  const rows = (Array.isArray(raw) ? raw : Object.entries(raw).map(([key, value]) => ({ key, value }))).map(parseJsonish);
+  const now = Date.now();
+  const sp = spacing || { start: now, step: HOUR };
+  const base = { now, start: sp.start, today: startOfDay(now), MIN, HOUR, DAY, rows };
+  const out = [];
+  rows.forEach((row, i) => {
+    const vars = { ...base, row, i, value: row != null && typeof row === 'object' ? row.value : row };
+    let t;
+    if (timeExpr != null && String(timeExpr).trim() !== '') {
+      t = attrTime(rowExpr(timeExpr, row, vars));
+    } else {
+      const tk = row && typeof row === 'object' && !Array.isArray(row) ? attrTimeKey(row) : null;
+      t = tk ? attrTime(getAttr(row, tk)) : Array.isArray(row) ? attrTime(row[0]) : sp.start + i * sp.step;
+    }
+    let v;
+    if (valueExpr != null && String(valueExpr).trim() !== '') {
+      const r = rowExpr(valueExpr, row, vars);
+      v = typeof r === 'boolean' ? (r ? 1 : 0) : looseNumber(r);
+    } else if (row != null && typeof row === 'object') {
+      v = Array.isArray(row) ? looseNumber(row[1]) : looseNumber(getAttr(row, attrValueKey(row)));
+    } else {
+      v = looseNumber(row);
+    }
+    if (t != null) out.push([t, v]);
+  });
   return out.sort((a, b) => a[0] - b[0]);
 }
 
@@ -3011,23 +3092,23 @@ class NightGraphCard extends HTMLElement {
 
   /** Is this entity's attribute a list drawn as its own time series? */
   _attrSeries(ec) {
-    return !!(ec && ec.attribute && this._plan(ec).mode === 'series');
+    if (!(ec && ec.attribute)) return false;
+    const mode = this._plan(ec).mode;
+    return mode === 'series' || mode === 'custom';
   }
 
   _attrSeriesPoints(ec) {
     const st = this._hass && this._hass.states[ec.entity];
     if (!st) return [];
     const pl = attrPlan(st.attributes, ec);
+    if (pl.mode === 'custom') {
+      return attrCustomSeries(getAttr(st.attributes, pl.path), ec.row_time, ec.row_value || (pl.rowPath ? pl.rowPath : ''), this._rowSpacing(ec));
+    }
     return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey, this._rowSpacing(ec));
   }
 
-  /** Where rows without a time go: the first at the start of the current interval, then one per interval (default 1 h). */
   _rowSpacing(ec) {
-    const step = parseDuration(ec.attribute_interval) || HOUR;
-    const now = Date.now();
-    const sod = startOfDay(now);
-    const start = step >= DAY ? startOfDay(now) : sod + Math.floor((now - sod) / step) * step;
-    return { start, step };
+    return rowSpacing(ec.attribute_interval);
   }
 
   /** How far past now the chart reaches (ms): 0 unless show_future is set.
@@ -3346,7 +3427,16 @@ class NightGraphCard extends HTMLElement {
   }
 }
 
-function histKey(ec) { return ec.entity + (ec.attribute ? '|' + ec.attribute : ''); }
+function histKey(ec) {
+  let k = ec.entity + (ec.attribute ? '|' + ec.attribute : '');
+  // two entries may read the same attribute in different ways
+  if (ec.attribute) {
+    const extra = ['attribute_list', 'attribute_value_key', 'attribute_time_key', 'attribute_interval', 'row_time', 'row_value']
+      .filter((x) => ec[x] != null && ec[x] !== '').map((x) => `${x}=${ec[x]}`);
+    if (extra.length) k += '|' + extra.join('|');
+  }
+  return k;
+}
 
 function esc(s) {
   return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
@@ -3488,6 +3578,22 @@ class NightGraphCardEditor extends HTMLElement {
     };
   }
 
+  /** A short preview of the points a list attribute gives: count and the first few. */
+  _attrPreview(ec, pl) {
+    const st = this._hass && this._hass.states[ec.entity];
+    if (!st) return '';
+    const raw = getAttr(st.attributes, pl.path);
+    const sp = rowSpacing(ec.attribute_interval);
+    const pts = pl.mode === 'custom'
+      ? attrCustomSeries(raw, ec.row_time, ec.row_value || pl.rowPath || '', sp)
+      : attrSeries(raw, pl.timeKey, pl.valueKey, sp);
+    if (!pts.length) return '<p class="hint">Preview: no points. Check the time of each row.</p>';
+    const L = (this._hass.locale && this._hass.locale.language) || undefined;
+    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
+    return `<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
+  }
+
   /** Options for a row key select: each key with an example value from the first row. */
   _keyOpts(sh, auto) {
     const ex = (x) => {
@@ -3608,6 +3714,15 @@ class NightGraphCardEditor extends HTMLElement {
     const ents = (c.entities = c.entities || []);
     switch (act) {
       case 'tab': this._tab = el.dataset.v; this._render(); return;
+      case 'ins': {
+        e.preventDefault();
+        const inp = this.shadowRoot.querySelector(`input[data-p="${el.dataset.p}"]`);
+        if (!inp) return;
+        const cur = inp.value.trim();
+        inp.value = cur ? `${cur} ${el.dataset.v}` : el.dataset.v;
+        inp.dispatchEvent(new Event('change', { bubbles: true }));
+        return;
+      }
       case 'type':
         c.chart_type = el.dataset.v;
         this._emit();
@@ -3691,6 +3806,12 @@ class NightGraphCardEditor extends HTMLElement {
     const cls = f.full ? 'f full' : 'f';
     const help = f.h ? `<small>${esc(f.h)}</small>` : '';
     switch (f.t) {
+      case 'html':
+        return `<div class="f full">${f.html || ''}</div>`;
+      case 'expr':
+        // text field with chips that add a row key (or variable) to it
+        return `<label class="f full"><span>${esc(f.l)}</span><input type="text" data-p="${f.p}" data-t="text" data-rr="1" value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || '')}" spellcheck="false" style="font-family:monospace">${help}</label>${
+          (f.toks || []).length ? `<div class="chips full">${f.toks.map((k) => `<button class="chip" data-act="ins" data-p="${f.p}" data-v="${esc(k)}">${esc(k)}</button>`).join('')}</div>` : ''}`;
       case 'bool':
         return `<label class="sw${f.full ? ' full' : ''}"><input type="checkbox" data-p="${f.p}" data-t="bool"${rr}${v ? ' checked' : ''}><i></i>${esc(f.l)}</label>`;
       case 'select':
@@ -3848,11 +3969,17 @@ class NightGraphCardEditor extends HTMLElement {
             const rows = pl.rowPath != null;
             const auto = rows ? 'Auto: plot each row over time' : 'Average of the values';
             const series = pl.mode === 'series';
+            const custom = pl.mode === 'custom';
+            const ident = (k) => (/^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k) ? k : `row['${k.replace(/'/g, "\\'")}']`);
+            const keyToks = sh.keys.map(ident);
             return [
-              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
-              { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => sh.keys.length > 0 || !!ec.attribute_value_key },
-              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series, h: series && !sh.timeKey ? 'No time found in the rows, so they are laid out from now: one row per interval below. Pick a key here if one holds the time.' : '' },
-              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => series && !sh.timeKey, h: 'The first row is the current hour (or interval). E.g. 15min, 1h, 1d.' },
+              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['custom', 'Custom: choose time and value yourself'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
+              { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => !custom && (sh.keys.length > 0 || !!ec.attribute_value_key) },
+              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series && !custom, h: series && !sh.timeKey ? 'No time found in the rows, so they are laid out from now: one row per interval below. Pick a key here if one holds the time.' : '' },
+              { p: P('row_value'), l: 'Value of each row', t: 'expr', toks: keyToks, ph: `auto (${pl.rowPath || sh.valueKey || 'value'})`, if: () => custom, h: 'A key from the row, or math with keys, e.g. sun / 1000 or (price + fee) * 1.25.' },
+              { p: P('row_time'), l: 'Time of each row', t: 'expr', toks: keyToks.concat(['i', 'today', 'start', 'HOUR', 'DAY']), ph: sh.timeKey ? `auto (${sh.timeKey})` : 'auto: one row per interval from now', if: () => custom, h: "A key holding a date, or build one: date + ' ' + hour + ':00', today + hour * HOUR, start + i * HOUR. (i = row number, today = midnight, start = this hour.)" },
+              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => (series && !sh.timeKey) || (custom && !sh.timeKey && !ec.row_time), h: 'The first row is the current hour (or interval). E.g. 15min, 1h, 1d.' },
+              { t: 'html', p: '', if: () => series || custom, html: this._attrPreview(ec, pl) },
             ];
           })(),
           { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },

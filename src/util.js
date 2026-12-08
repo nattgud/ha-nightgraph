@@ -507,8 +507,11 @@ function attrTime(v) {
   if (v == null || v === '') return null;
   if (v instanceof Date) return isFinite(v.getTime()) ? v.getTime() : null;
   if (typeof v === 'number') return isFinite(v) ? (Math.abs(v) < 1e11 ? v * 1000 : v) : null;
-  const s = String(v).trim();
+  let s = String(v).trim();
   if (/^-?\d+(\.\d+)?$/.test(s)) return attrTime(+s);
+  // "2026-12-08 6:00" / "2026-12-08T6:00": a space or a one-digit hour trips up some browsers
+  s = s.replace(/^(\d{4}-\d{2}-\d{2})[T ](\d)(?=:)/, '$1T0$2').replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:)/, '$1T$2');
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) s += 'T00:00'; // a plain date is local midnight, not UTC
   const t = Date.parse(s);
   return isFinite(t) ? t : null;
 }
@@ -596,6 +599,84 @@ function attrSeries(raw, timeKey, valueKey, spacing) {
       out.push([spacing.start + i * spacing.step, v]);
     });
   }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
+/** Where list rows without a time go: the first at the start of the current interval, then one per interval (default 1 h). */
+function rowSpacing(interval) {
+  const step = parseDuration(interval) || HOUR;
+  const now = Date.now();
+  const sod = startOfDay(now);
+  return { start: step >= DAY ? sod : sod + Math.floor((now - sod) / step) * step, step };
+}
+
+/* ---- custom rows: the user's own time and value per row (attribute_list: custom) ---- */
+
+const ROW_EXPR_CACHE = new Map();
+const ROW_EXPR_WARNED = new Set();
+const JS_RESERVED = new Set(('break case catch class const continue debugger default delete do else enum export extends false finally for function if '
+  + 'import in instanceof new null return super switch this throw true try typeof var void while with yield let static implements interface '
+  + 'package private protected public await arguments eval undefined NaN Infinity').split(' '));
+
+/** Evaluate a row expression ("sun", "sun / 1000", "date + ' ' + hour + ':00'") with the row's keys as variables.
+ *  Also available: row, i (row number), rows, now, start (this interval), today, MIN, HOUR, DAY.
+ *  Returns undefined when the expression fails. */
+function rowExpr(expr, row, vars) {
+  const obj = row != null && typeof row === 'object' && !Array.isArray(row) ? row : {};
+  const own = Object.keys(obj).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k) && !(k in vars));
+  const names = Object.keys(vars).concat(own);
+  const sig = expr + '\u0000' + names.join(',');
+  let fn = ROW_EXPR_CACHE.get(sig);
+  if (fn === undefined) {
+    try {
+      // eslint-disable-next-line no-new-func
+      fn = new Function(...names, `return (${expr});`);
+    } catch (e) {
+      fn = null;
+      if (!ROW_EXPR_WARNED.has(expr)) { ROW_EXPR_WARNED.add(expr); console.warn('nightgraph-card: cannot read expression', expr, e.message); }
+    }
+    if (ROW_EXPR_CACHE.size > 500) ROW_EXPR_CACHE.clear();
+    ROW_EXPR_CACHE.set(sig, fn);
+  }
+  if (!fn) return undefined;
+  try {
+    return fn(...Object.keys(vars).map((k) => vars[k]), ...own.map((k) => obj[k]));
+  } catch (e) {
+    return undefined;
+  }
+}
+
+/** A list attribute drawn with the user's own time and value per row.
+ *  timeExpr / valueExpr empty mean automatic (a known key; rows without time are laid out by `spacing`). */
+function attrCustomSeries(raw, timeExpr, valueExpr, spacing) {
+  raw = parseJsonish(raw);
+  if (raw == null || typeof raw !== 'object') return [];
+  // a {key: value} object becomes rows of {key, value}
+  const rows = (Array.isArray(raw) ? raw : Object.entries(raw).map(([key, value]) => ({ key, value }))).map(parseJsonish);
+  const now = Date.now();
+  const sp = spacing || { start: now, step: HOUR };
+  const base = { now, start: sp.start, today: startOfDay(now), MIN, HOUR, DAY, rows };
+  const out = [];
+  rows.forEach((row, i) => {
+    const vars = { ...base, row, i, value: row != null && typeof row === 'object' ? row.value : row };
+    let t;
+    if (timeExpr != null && String(timeExpr).trim() !== '') {
+      t = attrTime(rowExpr(timeExpr, row, vars));
+    } else {
+      const tk = row && typeof row === 'object' && !Array.isArray(row) ? attrTimeKey(row) : null;
+      t = tk ? attrTime(getAttr(row, tk)) : Array.isArray(row) ? attrTime(row[0]) : sp.start + i * sp.step;
+    }
+    let v;
+    if (valueExpr != null && String(valueExpr).trim() !== '') {
+      const r = rowExpr(valueExpr, row, vars);
+      v = typeof r === 'boolean' ? (r ? 1 : 0) : looseNumber(r);
+    } else if (row != null && typeof row === 'object') {
+      v = Array.isArray(row) ? looseNumber(row[1]) : looseNumber(getAttr(row, attrValueKey(row)));
+    } else {
+      v = looseNumber(row);
+    }
+    if (t != null) out.push([t, v]);
+  });
   return out.sort((a, b) => a[0] - b[0]);
 }
 
