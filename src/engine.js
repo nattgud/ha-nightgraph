@@ -435,11 +435,11 @@ class NGChart {
     if (!axes.left.used && !axes.right.used) axes.left.used = true;
 
     /* --- layout --- */
-    const fontPx = 11;
+    const fontPx = pxSize(o.font_size && o.font_size.axis, 11);
     const showX = show.x_axis && !spark;
     const showY = show.y_axis && !spark;
     const top = spark ? Math.min(52, H * 0.45) : 10;
-    const bottom = showX ? 22 : spark ? 2 : 6;
+    const bottom = showX ? Math.round(fontPx * 2) : spark ? 2 : 6;
     const plotH = Math.max(10, H - top - bottom);
     const tickCount = Math.max(2, Math.floor(plotH / 42));
     const named = Object.values(axes).filter((a) => a.named && a.used);
@@ -508,8 +508,8 @@ class NGChart {
     const gridAx = axes.left.used ? axes.left : axes.right.used ? axes.right : named[0] || axes.left;
     // x labels: about one per 56 px, or what x_axis.density / x_axis.interval ask for
     const xo = (o.x_axis && typeof o.x_axis === 'object') ? o.x_axis : {};
-    const xPx = { fewer: 90, more: 36, most: 24 }[xo.density] || 56;
-    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / xPx)), { step: parseDuration(xo.interval) || 0, fine: xPx < 56 });
+    const xPx = ({ fewer: 90, more: 36, most: 24 }[xo.density] || 56) * Math.max(1, fontPx / 11);
+    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / xPx)), { step: parseDuration(xo.interval) || 0, fine: xo.density === 'more' || xo.density === 'most' });
     if (show.grid && !spark) {
       ctx.strokeStyle = T.grid;
       ctx.lineWidth = 1;

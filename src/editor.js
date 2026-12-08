@@ -287,6 +287,8 @@ class NightGraphCardEditor extends HTMLElement {
     else if (t === 'number' || t === 'range') v = el.value === '' ? undefined : +el.value;
     else v = el.value === '' ? undefined : el.value;
     if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
+    // durations and sizes: a plain number is stored as a number (hours / pixels)
+    if (t === 'text' && typeof v === 'string' && /^(hours_to_show|font_size\.)/.test(p) && /^\d+(\.\d+)?$/.test(v.trim())) v = +v.trim();
     if (v === '__new' && /^entities\.\d+\.axis$/.test(p)) v = this._newAxisName(+p.split('.')[1]);
     if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
       // still default: keep config tidy
@@ -527,7 +529,8 @@ class NightGraphCardEditor extends HTMLElement {
     const time = this._isTime();
     const kindTimeish = time || type === 'heatmap';
     const usesRange = type !== 'gauge' && !(['pie', 'donut'].includes(type) && !this._stats());
-    const hours = +this._val('hours_to_show');
+    const back = parseDuration(this._val('hours_to_show'));
+    const hours = back ? back / HOUR : null;
     const span = this._val('span');
     const presets = [[1, '1h'], [6, '6h'], [12, '12h'], [24, '24h'], [48, '2d'], [168, '7d'], [720, '30d'], [2160, '90d'], [8760, '1y']];
     let html = `<div class="types">${Object.keys(TYPE_LABELS).map((t) => `
@@ -539,7 +542,7 @@ class NightGraphCardEditor extends HTMLElement {
       html += '<div class="h">Time range</div>';
       html += this._fields([
         { p: 'span', l: 'Period', t: 'select', o: OPT.span, rr: true },
-        { p: 'hours_to_show', l: 'Hours to show', t: 'number', min: 0.1, if: () => span === 'rolling', rr: true },
+        { p: 'hours_to_show', l: 'Time to show', t: 'text', ph: 'e.g. 24, 90min, 2h, 3d', if: () => span === 'rolling', rr: true, h: 'Hours, or a duration like 10min, 2h, 3d. 0 shows only future values (needs "Show future values").' },
       ]);
       if (span === 'rolling') {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
@@ -827,6 +830,11 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'show.pie_labels', l: 'Percent labels', t: 'bool', if: () => type === 'pie' || type === 'donut' },
       { p: 'show.glow', l: 'Neon glow', t: 'bool', if: () => time || type === 'gauge' },
     ]);
+    const sizes = [['title', 'Title', 16], ['value', 'Current values', 24], ['unit', 'Units', 14], ['name', 'Names', 12], ['legend', 'Legend', 12], ['axis', 'Axis labels', 11]];
+    html += this._sec('fonts', 'Text sizes', null, sizes.map(([k, l, d]) => ({
+      p: `font_size.${k}`, l, t: 'text', ph: `${d} (px, or 1.2em)`,
+      if: () => k === 'axis' ? time && type !== 'sparkline' : k === 'legend' ? !['gauge', 'sparkline'].includes(type) : ['value', 'unit', 'name'].includes(k) ? ['line', 'area', 'bar'].includes(type) : true,
+    })));
     html += '<div class="h">Behaviour & look</div>';
     html += this._fields([
       { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },

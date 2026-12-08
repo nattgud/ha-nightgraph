@@ -175,6 +175,24 @@ function parseDuration(v) {
   return n > 0 ? n * mult : null;
 }
 
+/** A CSS font size from config: a number (or "14") is pixels, "1.2em" / "90%" / "14px" pass through. Else null. */
+function cssSize(v) {
+  if (v == null || v === '') return null;
+  const t = String(v).trim();
+  if (/^\d+(\.\d+)?$/.test(t)) return +t > 0 ? `${t}px` : null;
+  return /^\d+(\.\d+)?(px|em|rem|%|pt|vw|vh)$/i.test(t) ? t : null;
+}
+
+/** Pixels for canvas text from a config size; em/rem/% are relative to `base`. Else `base`. */
+function pxSize(v, base) {
+  const t = cssSize(v);
+  if (!t) return base;
+  const n = parseFloat(t);
+  const u = t.replace(/^[\d.]+/, '').toLowerCase();
+  const px = u === 'px' ? n : u === '%' ? base * n / 100 : u === 'pt' ? n * 4 / 3 : u === 'em' || u === 'rem' ? base * n : base;
+  return clamp(px, 6, 48);
+}
+
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
 function thStrength(pct) {
   const n = parseFloat(pct);

@@ -132,8 +132,8 @@ entities:
 | `chart_type` | `line` | `line`, `area`, `bar`, `sparkline`, `gauge`, `pie`, `donut`, `heatmap` |
 | `title` | | Card title |
 | `entities` | | List of entity ids, or objects (see below) |
-| `span` | `rolling` | `rolling`, `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year` |
-| `hours_to_show` | `24` | Window length when `span: rolling` |
+| `span` | `rolling` | `rolling`, `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year`. Calendar periods start exactly at their start: `today` draws no values from yesterday |
+| `hours_to_show` | `24` | Window length when `span: rolling`: hours (`24`, `0.5`) or a duration (`10min`, `2h`, `3d`, `1w`). `0` together with `show_future` shows only what lies ahead, nothing from before now |
 | `show_future` | off | Reach past now to show future values, like forecasts and price lists. `auto` reaches as far as values exist. A duration such as `12h` or `2d` (or a number of hours) is a fixed time ahead. Works with every `span`. Sensors themselves still stop at now |
 | `now_line` | `true` | Draw a dashed "now" line when `show_future` is on |
 | `source` | `history` | `history` or `statistics` |
@@ -160,6 +160,7 @@ entities:
 | `animate` | `true` | Entry animations |
 | `transparent` | `false` | No card background |
 | `click_opens_more_info` | `true` | |
+| `font_size` | | Text sizes: `{title, value, unit, name, legend, axis}`. A number is pixels (`14`); `1.2em`, `90%`, `14px` also work. `value` and `unit` are the current values in the header, `name` the names under them, `axis` the axis labels |
 | `x_axis` | | `{density, interval}`. `density`: `fewer`, `more` or `most` time labels (`more` and `most` also allow steps of seconds and 2 minutes on short spans). `interval`: a fixed step between labels, e.g. `10min`, `1h`, `1d`; labels that would overlap are skipped |
 | `y_axis` / `y_axis_right` | | `{min, max, unit, decimals, label}` |
 | `axes_by_unit` | `false` | One Y axis per unit. The first unit gets the left axis, the second the right one, and every further unit its own axis. Entities with an `axis` of their own keep it |

@@ -1,7 +1,7 @@
-/*! NightGraph v1.8.5 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.8.6 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.8.5';
+const NG_VERSION = '1.8.6';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -178,6 +178,24 @@ function parseDuration(v) {
   const u = mt[2] || 'h';
   const mult = u[0] === 's' ? 1000 : u === 'm' || u === 'min' ? MIN : u[0] === 'h' ? HOUR : u[0] === 'd' ? DAY : 7 * DAY;
   return n > 0 ? n * mult : null;
+}
+
+/** A CSS font size from config: a number (or "14") is pixels, "1.2em" / "90%" / "14px" pass through. Else null. */
+function cssSize(v) {
+  if (v == null || v === '') return null;
+  const t = String(v).trim();
+  if (/^\d+(\.\d+)?$/.test(t)) return +t > 0 ? `${t}px` : null;
+  return /^\d+(\.\d+)?(px|em|rem|%|pt|vw|vh)$/i.test(t) ? t : null;
+}
+
+/** Pixels for canvas text from a config size; em/rem/% are relative to `base`. Else `base`. */
+function pxSize(v, base) {
+  const t = cssSize(v);
+  if (!t) return base;
+  const n = parseFloat(t);
+  const u = t.replace(/^[\d.]+/, '').toLowerCase();
+  const px = u === 'px' ? n : u === '%' ? base * n / 100 : u === 'pt' ? n * 4 / 3 : u === 'em' || u === 'rem' ? base * n : base;
+  return clamp(px, 6, 48);
 }
 
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
@@ -1453,11 +1471,11 @@ class NGChart {
     if (!axes.left.used && !axes.right.used) axes.left.used = true;
 
     /* --- layout --- */
-    const fontPx = 11;
+    const fontPx = pxSize(o.font_size && o.font_size.axis, 11);
     const showX = show.x_axis && !spark;
     const showY = show.y_axis && !spark;
     const top = spark ? Math.min(52, H * 0.45) : 10;
-    const bottom = showX ? 22 : spark ? 2 : 6;
+    const bottom = showX ? Math.round(fontPx * 2) : spark ? 2 : 6;
     const plotH = Math.max(10, H - top - bottom);
     const tickCount = Math.max(2, Math.floor(plotH / 42));
     const named = Object.values(axes).filter((a) => a.named && a.used);
@@ -1526,8 +1544,8 @@ class NGChart {
     const gridAx = axes.left.used ? axes.left : axes.right.used ? axes.right : named[0] || axes.left;
     // x labels: about one per 56 px, or what x_axis.density / x_axis.interval ask for
     const xo = (o.x_axis && typeof o.x_axis === 'object') ? o.x_axis : {};
-    const xPx = { fewer: 90, more: 36, most: 24 }[xo.density] || 56;
-    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / xPx)), { step: parseDuration(xo.interval) || 0, fine: xPx < 56 });
+    const xPx = ({ fewer: 90, more: 36, most: 24 }[xo.density] || 56) * Math.max(1, fontPx / 11);
+    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / xPx)), { step: parseDuration(xo.interval) || 0, fine: xo.density === 'more' || xo.density === 'most' });
     if (show.grid && !spark) {
       ctx.strokeStyle = T.grid;
       ctx.lineWidth = 1;
@@ -2955,20 +2973,20 @@ ha-card { height: 100%; display: flex; flex-direction: column; overflow: hidden;
 ha-card.transparent { background: none; box-shadow: none; border: none; }
 .header { display: flex; align-items: center; gap: 8px; }
 .header[hidden], .states[hidden], .legend[hidden] { display: none; }
-.title { flex: 1; font-size: var(--ha-card-header-font-size, 16px); font-weight: 500; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 28px; }
+.title { flex: 1; font-size: var(--ng-fs-title, var(--ha-card-header-font-size, 16px)); font-weight: 500; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: max(28px, 1.3em); }
 .reset { border: none; cursor: pointer; font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px; color: var(--primary-text-color); background: var(--secondary-background-color, rgba(127,127,127,.18)); }
 .reset[hidden] { display: none; }
 .states { display: flex; flex-wrap: wrap; gap: 2px 20px; margin: 0 0 6px; }
 .state { cursor: pointer; min-width: 0; }
-.state .v { font-size: 24px; font-weight: 500; color: var(--primary-text-color); line-height: 1.2; white-space: nowrap; }
-.state .u { font-size: 14px; color: var(--secondary-text-color); margin-left: 2px; font-weight: 400; }
-.state .n { font-size: 12px; color: var(--secondary-text-color); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.state .v { font-size: var(--ng-fs-value, 24px); font-weight: 500; color: var(--primary-text-color); line-height: 1.2; white-space: nowrap; }
+.state .u { font-size: var(--ng-fs-unit, 14px); color: var(--secondary-text-color); margin-left: 2px; font-weight: 400; }
+.state .n { font-size: var(--ng-fs-name, 12px); color: var(--secondary-text-color); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .chart { position: relative; flex: 1 1 auto; min-height: var(--ng-height, 200px); }
 canvas { position: absolute; left: 0; top: 0; display: block; -webkit-tap-highlight-color: transparent; }
 .msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; color: var(--secondary-text-color); font-size: 13px; pointer-events: none; }
 .msg[hidden] { display: none; }
-.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin-top: 8px; font-size: 12px; color: var(--secondary-text-color); }
+.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin-top: 8px; font-size: var(--ng-fs-legend, 12px); color: var(--secondary-text-color); }
 .legend.top { margin: 0 0 8px; }
 .li { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 2px 0; }
 .li.off { opacity: .4; }
@@ -3081,6 +3099,12 @@ class NightGraphCard extends HTMLElement {
     this.$.reset.hidden = true;
     this.style.setProperty('--ng-height', `${(+c.height || 200) + this._brushExtra()}px`);
     this.$.card.classList.toggle('transparent', !!c.transparent);
+    // optional text sizes: a number is pixels, text is any CSS size ("1.2em")
+    const fs = c.font_size && typeof c.font_size === 'object' ? c.font_size : {};
+    for (const k of ['title', 'value', 'unit', 'name', 'legend']) {
+      const v = cssSize(fs[k]);
+      if (v) this.style.setProperty(`--ng-fs-${k}`, v); else this.style.removeProperty(`--ng-fs-${k}`);
+    }
     if (this._hass) this._update(true);
   }
 
@@ -3204,10 +3228,7 @@ class NightGraphCard extends HTMLElement {
       case 'this_month': { const s = startOfMonth(now); r = [s, addUnit(s, 'month')]; break; }
       case 'last_month': { const s = addUnit(startOfMonth(now), 'month', -1); r = [s, addUnit(s, 'month')]; break; }
       case 'this_year': { const s = startOfYear(now); r = [s, addUnit(s, 'year')]; break; }
-      default: {
-        const hours = Math.max(0.05, +c.hours_to_show || 24);
-        r = [now - hours * HOUR, now];
-      }
+      default: r = [now - this._backMs(now), now];
     }
     // optional: reach past now to show future values (forecasts, price lists…)
     const ahead = this._futureMs(now);
@@ -3217,6 +3238,19 @@ class NightGraphCard extends HTMLElement {
       r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' ? addUnit(sod, 'day') : r[1])];
     }
     return r;
+  }
+
+  /** How far back a rolling window reaches (ms): hours_to_show as hours or a duration ("90min", "2h", "3d").
+   *  0 starts at now, but only when the chart shows future values (else there would be nothing to show). */
+  _backMs(now) {
+    const v = this._config.hours_to_show;
+    if ((v === 0 || String(v).trim() === '0') && this._futureMs(now) > 0) return 0;
+    return Math.max(3 * MIN, parseDuration(v) || 24 * HOUR);
+  }
+
+  /** Calendar periods (today, this week…) start at a fixed time: nothing before it is drawn. */
+  _fixedStart() {
+    return this._config.span !== 'rolling' && !!this._config.span;
   }
 
   _bucketUnit(range) {
@@ -3284,7 +3318,8 @@ class NightGraphCard extends HTMLElement {
     if (configChanged) this._scheduleRender();
     try {
       // a little extra history before the window so lines enter from the left edge
-      const fetchStart = range[0] - (this._kind() === 'heatmap' ? 0 : Math.min(HOUR, (range[1] - range[0]) * 0.02));
+      // (not for calendar periods: today must not start with yesterday's values)
+      const fetchStart = range[0] - (this._kind() === 'heatmap' || this._fixedStart() ? 0 : Math.min(HOUR, (range[1] - range[0]) * 0.02));
       const fetchEnd = Math.min(Date.now(), range[1]);
       const jobs = [];
       const plain = [...new Set(histEcs.filter((e) => !e.attribute && !e.data_generator).map((e) => e.entity))];
@@ -3574,6 +3609,19 @@ class NightGraphCard extends HTMLElement {
         pts = aggregateBuckets(raw, makeBuckets(range[0], range[1], unit), this._aggregate(ec), cut);
       } else {
         pts = raw.slice();
+        // calendar periods: drop values from before the start (e.g. yesterday's last value on "today").
+        // Home Assistant stamps the carried-over value with the start time itself, so that one goes too
+        // (lists keep a value at the start: there it is their own). It is kept only when the period
+        // has no values of its own yet (the sensor hasn't changed since).
+        if (this._fixedStart()) {
+          const own = this._attrSeries(ec);
+          const inside = pts.filter((p) => p[0] > range[0] || (own && p[0] === range[0]));
+          pts = inside.length || !pts.length ? inside : [[range[0], pts[pts.length - 1][1]]];
+        } else if (range[0] >= now - 1000 && pts.length && pts[0][0] < range[0]) {
+          // hours_to_show 0 (future only): nothing from the past, the chart starts with the value at now
+          const i = binarySearch(pts, range[0]);
+          pts = [[range[0], pts[i][1]]].concat(pts.slice(i + 1).filter((p) => p[0] > range[0]));
+        }
         // extend the last known value to "now" so lines reach the right edge
         if (pts.length && now <= range[1] + 60e3 && pts[pts.length - 1][1] != null && pts[pts.length - 1][0] < now) {
           pts.push([now, pts[pts.length - 1][1]]);
@@ -4049,6 +4097,8 @@ class NightGraphCardEditor extends HTMLElement {
     else if (t === 'number' || t === 'range') v = el.value === '' ? undefined : +el.value;
     else v = el.value === '' ? undefined : el.value;
     if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
+    // durations and sizes: a plain number is stored as a number (hours / pixels)
+    if (t === 'text' && typeof v === 'string' && /^(hours_to_show|font_size\.)/.test(p) && /^\d+(\.\d+)?$/.test(v.trim())) v = +v.trim();
     if (v === '__new' && /^entities\.\d+\.axis$/.test(p)) v = this._newAxisName(+p.split('.')[1]);
     if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
       // still default: keep config tidy
@@ -4289,7 +4339,8 @@ class NightGraphCardEditor extends HTMLElement {
     const time = this._isTime();
     const kindTimeish = time || type === 'heatmap';
     const usesRange = type !== 'gauge' && !(['pie', 'donut'].includes(type) && !this._stats());
-    const hours = +this._val('hours_to_show');
+    const back = parseDuration(this._val('hours_to_show'));
+    const hours = back ? back / HOUR : null;
     const span = this._val('span');
     const presets = [[1, '1h'], [6, '6h'], [12, '12h'], [24, '24h'], [48, '2d'], [168, '7d'], [720, '30d'], [2160, '90d'], [8760, '1y']];
     let html = `<div class="types">${Object.keys(TYPE_LABELS).map((t) => `
@@ -4301,7 +4352,7 @@ class NightGraphCardEditor extends HTMLElement {
       html += '<div class="h">Time range</div>';
       html += this._fields([
         { p: 'span', l: 'Period', t: 'select', o: OPT.span, rr: true },
-        { p: 'hours_to_show', l: 'Hours to show', t: 'number', min: 0.1, if: () => span === 'rolling', rr: true },
+        { p: 'hours_to_show', l: 'Time to show', t: 'text', ph: 'e.g. 24, 90min, 2h, 3d', if: () => span === 'rolling', rr: true, h: 'Hours, or a duration like 10min, 2h, 3d. 0 shows only future values (needs "Show future values").' },
       ]);
       if (span === 'rolling') {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
@@ -4589,6 +4640,11 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'show.pie_labels', l: 'Percent labels', t: 'bool', if: () => type === 'pie' || type === 'donut' },
       { p: 'show.glow', l: 'Neon glow', t: 'bool', if: () => time || type === 'gauge' },
     ]);
+    const sizes = [['title', 'Title', 16], ['value', 'Current values', 24], ['unit', 'Units', 14], ['name', 'Names', 12], ['legend', 'Legend', 12], ['axis', 'Axis labels', 11]];
+    html += this._sec('fonts', 'Text sizes', null, sizes.map(([k, l, d]) => ({
+      p: `font_size.${k}`, l, t: 'text', ph: `${d} (px, or 1.2em)`,
+      if: () => k === 'axis' ? time && type !== 'sparkline' : k === 'legend' ? !['gauge', 'sparkline'].includes(type) : ['value', 'unit', 'name'].includes(k) ? ['line', 'area', 'bar'].includes(type) : true,
+    })));
     html += '<div class="h">Behaviour & look</div>';
     html += this._fields([
       { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },
