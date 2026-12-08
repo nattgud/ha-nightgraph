@@ -493,6 +493,19 @@ class NGChart {
       }
       return g;
     };
+    // Same bands for the outline style: threshold color (alpha = strength) inside a threshold, transparent outside.
+    const thOutlineGradient = (ax, strength = 1) => {
+      const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
+      const range = ax.max - ax.min || 1;
+      const spans = thresholdSpans(ths, ax.min, ax.max);
+      if (!spans.length) spans.push([ax.min, ax.max, thresholdMatch(ths, ax.min)]);
+      for (const [a, b, th] of spans) {
+        const col = th ? rgba(th.color, strength) : 'rgba(0,0,0,0)';
+        g.addColorStop(clamp((a - ax.min) / range, 0, 1), col);
+        g.addColorStop(clamp((b - ax.min) / range, 0, 1), col);
+      }
+      return g;
+    };
 
     /* --- clip for animation --- */
     ctx.save();
@@ -536,7 +549,9 @@ class NGChart {
           const hovered = hoverT != null && hoverT >= ts && hoverT < te;
           if (hovered) hoverBucket = [ts, te];
           let col = s.color;
-          if (o.color_by_threshold && ths.length && ax === axes.left) col = thresholdColor(ths, v, s.color);
+          const barTh = o.color_by_threshold && ths.length && ax === axes.left;
+          const outlineTh = barTh && s.thStyle === 'outline' ? thresholdMatch(ths, v) : null;
+          if (barTh && s.thStyle !== 'outline') col = thresholdColor(ths, v, s.color, s.thStrength);
           const yTop = Math.min(yFrom, yTo);
           const hgt = Math.abs(yTo - yFrom);
           const g = ctx.createLinearGradient(0, yTop, 0, yTop + Math.max(1, hgt));
@@ -547,6 +562,13 @@ class NGChart {
           const r = o.bar_radius != null ? +o.bar_radius : Math.min(4, bw / 3);
           roundRect(ctx, bx, yTop, bw, hgt, v >= 0 ? [r, r, 0, 0] : [0, 0, r, r]);
           ctx.fill();
+          if (outlineTh && hgt > 0) {
+            const ow = Math.min(s.thOutlineWidth, bw / 3);
+            ctx.lineWidth = ow;
+            ctx.strokeStyle = rgba(outlineTh.color, s.thStrength);
+            roundRect(ctx, bx + ow / 2, yTop + ow / 2, Math.max(0.5, bw - ow), Math.max(0.5, hgt - ow), v >= 0 ? [r, r, 0, 0] : [0, 0, r, r]);
+            ctx.stroke();
+          }
         }
       });
     }
@@ -558,7 +580,9 @@ class NGChart {
       const segs = this._segments(s, X, (v) => Y(ax, v), x0, x1, plot);
       const curve = s.curve || 'smooth';
       const lw = s.lineWidth != null ? +s.lineWidth : 2;
-      const useTh = o.color_by_threshold && ths.length && ax === axes.left;
+      const anyTh = o.color_by_threshold && ths.length && ax === axes.left;
+      const outline = anyTh && s.thStyle === 'outline';
+      const useTh = anyTh && !outline;
       if (s.type === 'area' || s.fillOpacity > 0) {
         const fo = s.fillOpacity != null ? +s.fillOpacity : 0.3;
         const baseY = Y(ax, clamp(0, ax.min, ax.max));
@@ -579,6 +603,22 @@ class NGChart {
           ctx.closePath();
           ctx.fill();
         }
+      }
+      if (lw > 0 && outline) {
+        // outline style: a wider stroke in the threshold color underneath the line
+        ctx.save();
+        ctx.lineWidth = lw + 2 * s.thOutlineWidth;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = thOutlineGradient(ax, s.thStrength);
+        if (s.dash) ctx.setLineDash(String(s.dash).split(/[ ,]+/).map(Number));
+        for (const seg of segs) {
+          if (seg.length < 2) continue;
+          ctx.beginPath();
+          tracePath(ctx, seg, curve, true);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
       if (lw > 0) {
         ctx.save();

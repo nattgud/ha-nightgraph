@@ -137,6 +137,8 @@ entities:
 | `thresholds` | | List of `{value, color, label, direction}`. `direction`: `above` (default, color applies at or above the value) or `below` (at or below) |
 | `color_by_threshold` | `false` | Color lines, bars and heatmaps by threshold |
 | `threshold_strength` | `100` | How strongly threshold colors apply, in percent (0 = entity color, 100 = full threshold color). Can be set per entity. |
+| `threshold_style` | `color` | How threshold colors show on lines, areas and bars: `color` recolors the line, `outline` keeps the entity color and draws a thin outline in the threshold color where the value is within a threshold. Can be set per entity |
+| `threshold_outline_width` | `1.5` | Outline width in px for `threshold_style: outline`. Can be set per entity |
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |
 | `zoom` | `true` | Zoom by dragging with the mouse, the scroll wheel or pinching on touch screens. Drag with one finger to pan a zoomed chart, horizontal scroll pans too. Double-click or double-tap resets |
 | `zoom_wheel` | `always` | Scroll wheel zoom: `always`, `ctrl` (only with Ctrl/⌘ held) or `off`. When the chart is fully zoomed out, scrolling down scrolls the page |
@@ -164,6 +166,7 @@ entities:
 | `multiply`, `offset`, `invert` | Transform values |
 | `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
 | `threshold_strength` | Threshold color strength for this entity, 0–100 % (overrides the card value) |
+| `threshold_style`, `threshold_outline_width` | Threshold style for this entity (`color` or `outline`) and outline width (override the card values) |
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
 

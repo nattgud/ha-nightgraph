@@ -1,7 +1,7 @@
-/*! NightGraph v1.3.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.4.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.3.0';
+const NG_VERSION = '1.4.0';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -875,6 +875,19 @@ class NGChart {
       }
       return g;
     };
+    // Same bands for the outline style: threshold color (alpha = strength) inside a threshold, transparent outside.
+    const thOutlineGradient = (ax, strength = 1) => {
+      const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
+      const range = ax.max - ax.min || 1;
+      const spans = thresholdSpans(ths, ax.min, ax.max);
+      if (!spans.length) spans.push([ax.min, ax.max, thresholdMatch(ths, ax.min)]);
+      for (const [a, b, th] of spans) {
+        const col = th ? rgba(th.color, strength) : 'rgba(0,0,0,0)';
+        g.addColorStop(clamp((a - ax.min) / range, 0, 1), col);
+        g.addColorStop(clamp((b - ax.min) / range, 0, 1), col);
+      }
+      return g;
+    };
 
     /* --- clip for animation --- */
     ctx.save();
@@ -918,7 +931,9 @@ class NGChart {
           const hovered = hoverT != null && hoverT >= ts && hoverT < te;
           if (hovered) hoverBucket = [ts, te];
           let col = s.color;
-          if (o.color_by_threshold && ths.length && ax === axes.left) col = thresholdColor(ths, v, s.color);
+          const barTh = o.color_by_threshold && ths.length && ax === axes.left;
+          const outlineTh = barTh && s.thStyle === 'outline' ? thresholdMatch(ths, v) : null;
+          if (barTh && s.thStyle !== 'outline') col = thresholdColor(ths, v, s.color, s.thStrength);
           const yTop = Math.min(yFrom, yTo);
           const hgt = Math.abs(yTo - yFrom);
           const g = ctx.createLinearGradient(0, yTop, 0, yTop + Math.max(1, hgt));
@@ -929,6 +944,13 @@ class NGChart {
           const r = o.bar_radius != null ? +o.bar_radius : Math.min(4, bw / 3);
           roundRect(ctx, bx, yTop, bw, hgt, v >= 0 ? [r, r, 0, 0] : [0, 0, r, r]);
           ctx.fill();
+          if (outlineTh && hgt > 0) {
+            const ow = Math.min(s.thOutlineWidth, bw / 3);
+            ctx.lineWidth = ow;
+            ctx.strokeStyle = rgba(outlineTh.color, s.thStrength);
+            roundRect(ctx, bx + ow / 2, yTop + ow / 2, Math.max(0.5, bw - ow), Math.max(0.5, hgt - ow), v >= 0 ? [r, r, 0, 0] : [0, 0, r, r]);
+            ctx.stroke();
+          }
         }
       });
     }
@@ -940,7 +962,9 @@ class NGChart {
       const segs = this._segments(s, X, (v) => Y(ax, v), x0, x1, plot);
       const curve = s.curve || 'smooth';
       const lw = s.lineWidth != null ? +s.lineWidth : 2;
-      const useTh = o.color_by_threshold && ths.length && ax === axes.left;
+      const anyTh = o.color_by_threshold && ths.length && ax === axes.left;
+      const outline = anyTh && s.thStyle === 'outline';
+      const useTh = anyTh && !outline;
       if (s.type === 'area' || s.fillOpacity > 0) {
         const fo = s.fillOpacity != null ? +s.fillOpacity : 0.3;
         const baseY = Y(ax, clamp(0, ax.min, ax.max));
@@ -961,6 +985,22 @@ class NGChart {
           ctx.closePath();
           ctx.fill();
         }
+      }
+      if (lw > 0 && outline) {
+        // outline style: a wider stroke in the threshold color underneath the line
+        ctx.save();
+        ctx.lineWidth = lw + 2 * s.thOutlineWidth;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = thOutlineGradient(ax, s.thStrength);
+        if (s.dash) ctx.setLineDash(String(s.dash).split(/[ ,]+/).map(Number));
+        for (const seg of segs) {
+          if (seg.length < 2) continue;
+          ctx.beginPath();
+          tracePath(ctx, seg, curve, true);
+          ctx.stroke();
+        }
+        ctx.restore();
       }
       if (lw > 0) {
         ctx.save();
@@ -1936,6 +1976,7 @@ const DEFAULTS = {
   animate: true,
   click_opens_more_info: true,
   color_by_threshold: false,
+  threshold_style: 'color',
   thresholds: [],
   show: {
     header: true,
@@ -2434,6 +2475,8 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        thStyle: String((ec.threshold_style || c.threshold_style || 'color')).toLowerCase() === 'outline' ? 'outline' : 'color',
+        thOutlineWidth: clamp(parseFloat(ec.threshold_outline_width ?? c.threshold_outline_width) || 1.5, 0.5, 10),
         thStrength: thStrength(ec.threshold_strength !== undefined && ec.threshold_strength !== '' ? ec.threshold_strength : c.threshold_strength),
         dash: ec.dash,
         min: ec.min !== undefined ? +ec.min : undefined,
@@ -3035,7 +3078,9 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('curve'), l: 'Line curve', t: 'select', o: [['', 'Same as chart']].concat(OPT.curve), if: () => time && sType !== 'bar' },
           { p: P('line_width'), l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5, ph: String(this._val('line_width')), if: () => time && sType !== 'bar' },
           { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
-          { p: P('threshold_strength'), l: 'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
+          { p: P('threshold_style'), l: 'Threshold style', t: 'select', o: [['', 'Same as chart'], ['color', 'Recolor the line'], ['outline', 'Outline around the line']], if: () => (this._c.thresholds || []).length > 0 && this._val('color_by_threshold') && ['line', 'area', 'bar', 'sparkline'].includes(type), rr: true },
+          { p: P('threshold_outline_width'), l: 'Outline width (px)', t: 'number', min: 0.5, max: 10, step: 0.5, ph: String(this._val('threshold_outline_width') ?? 1.5), if: () => (this._c.thresholds || []).length > 0 && this._val('color_by_threshold') && (getPath(this._c, P('threshold_style')) || this._val('threshold_style')) === 'outline' },
+          { p: P('threshold_strength'), l:'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
           { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
           { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
           { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
@@ -3126,6 +3171,8 @@ class NightGraphCardEditor extends HTMLElement {
       html += '<div style="height:10px"></div>';
       html += this._fields([
         { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge', rr: true },
+        { p: 'threshold_style', l: 'Threshold style', t: 'select', o: [['color', 'Recolor the line'], ['outline', 'Outline around the line']], if: () => ['line', 'area', 'bar', 'sparkline'].includes(type) && this._val('color_by_threshold'), rr: true },
+        { p: 'threshold_outline_width', l: 'Outline width (px)', t: 'number', min: 0.5, max: 10, step: 0.5, ph: '1.5', if: () => ['line', 'area', 'bar', 'sparkline'].includes(type) && this._val('color_by_threshold') && this._val('threshold_style') === 'outline' },
         { p: 'threshold_strength', l: 'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: '100', if: () => type === 'gauge' || this._val('color_by_threshold') },
         { p: 'show.thresholds', l: 'Show threshold lines', t: 'bool', if: () => time },
         { p: 'show.threshold_bands', l: 'Shade threshold bands', t: 'bool', if: () => time },

@@ -22,6 +22,7 @@ const DEFAULTS = {
   animate: true,
   click_opens_more_info: true,
   color_by_threshold: false,
+  threshold_style: 'color',
   thresholds: [],
   show: {
     header: true,
@@ -520,6 +521,8 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        thStyle: String((ec.threshold_style || c.threshold_style || 'color')).toLowerCase() === 'outline' ? 'outline' : 'color',
+        thOutlineWidth: clamp(parseFloat(ec.threshold_outline_width ?? c.threshold_outline_width) || 1.5, 0.5, 10),
         thStrength: thStrength(ec.threshold_strength !== undefined && ec.threshold_strength !== '' ? ec.threshold_strength : c.threshold_strength),
         dash: ec.dash,
         min: ec.min !== undefined ? +ec.min : undefined,
