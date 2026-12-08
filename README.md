@@ -290,6 +290,8 @@ Some examples:
 | `1:45 PM` | `{h}:{mm} {ampm}` |
 | `slot_55` (quarter number) | `slot_{q}`, with `row_time: today + q * 15 * MIN` |
 
+**Minutes or decimal hours?** One name such as `t13.45` could mean either, so the pattern decides. `t{h}.{m}` reads the number after the dot as minutes: `t13.45` is 13:45. `t{h}` reads the whole number as hours: `t13.75` is 13.75 h, which is 13:45. The visual editor looks at all of the names and suggests a pattern that fits them; click it to use it. It also warns when a part can't be right, e.g. a "minute" of 75, and lists the names that don't match.
+
 Any other name, like `{q}` above, captures any text. All parts can be used in `row_time` and `row_value`, and `row_time` wins over the parts. A regular expression with groups also works, e.g. `^t(?<h>[\d.]+)$`; numbered groups are `g1`, `g2`… `row_match_key` matches the pattern against another key of each row instead of the name.
 
 ```yaml

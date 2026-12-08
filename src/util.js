@@ -745,6 +745,99 @@ function rowMatchNames(p) {
   return names.length ? names : Array.from({ length: groups }, (_, i) => `g${i + 1}`);
 }
 
+/** The text a pattern is matched against in one row: the name (key) of a {key, value} row, else matchKey or the row's time. */
+function rowSubject(row, matchKey) {
+  if (row != null && typeof row === 'object' && !Array.isArray(row)) {
+    return matchKey ? getAttr(row, matchKey) : row.key !== undefined ? row.key : getAttr(row, attrTimeKey(row));
+  }
+  return Array.isArray(row) ? row[0] : row;
+}
+
+/** Every row's match text, for checking and suggesting patterns. */
+function rowSubjects(raw, matchKey) {
+  raw = parseJsonish(raw);
+  if (raw == null || typeof raw !== 'object') return [];
+  const rows = Array.isArray(raw) ? raw.map(parseJsonish) : Object.entries(raw).map(([key, value]) => ({ key, value }));
+  return rows.map((r) => rowSubject(r, matchKey)).filter((s) => s != null && typeof s !== 'object').map(String);
+}
+
+/** The parts a pattern takes out of one text, or null when it doesn't match. */
+function matchParts(re, text) {
+  const mm = String(text).match(re);
+  if (!mm) return null;
+  const parts = {};
+  if (mm.groups) for (const g of Object.keys(mm.groups)) parts[g] = capturedValue(mm.groups[g]);
+  return parts;
+}
+
+/** What is wrong with a part, e.g. a minute of 75. Null when it looks right. */
+function partProblem(parts) {
+  const P = (ks) => { for (const k of ks) if (parts[k] != null && parts[k] !== '') return +parts[k]; return null; };
+  const m = P(PART_KEYS.min), s = P(PART_KEYS.sec), h = P(PART_KEYS.hour), mo = P(PART_KEYS.month);
+  const d = parts.dd != null ? +parts.dd : /^\d{1,2}$/.test(String(parts.day ?? '')) ? +parts.day : null;
+  // a minute or second with more parts after it must be below 60; an hour within a day below 24 (or 24 for "end of day")
+  if (m != null && m >= 60 && (h != null || s != null)) return { part: 'minute', value: m };
+  if (s != null && s >= 60 && (m != null || h != null)) return { part: 'second', value: s };
+  if (h != null && h > 24 && parts.date == null && parts.unix == null) return { part: 'hour', value: h };
+  if (mo != null && (mo < 1 || mo > 12)) return { part: 'month', value: mo };
+  if (parts.date != null) {
+    const t = String(parts.date);
+    const looks = /\d{4}-\d{1,2}-\d{1,2}|\d{1,2}[./-]\d{1,2}[./-]\d{2,4}|[A-Za-z]{3,}\.? \d{1,2}|\d{1,2}\.? [A-Za-z]{3,}/.test(t);
+    if (!looks || attrTime(t) == null) return { part: 'date', value: t };
+  }
+  if (d != null && (d < 1 || d > 31)) return { part: 'day', value: d };
+  return null;
+}
+
+/** How a pattern fits the texts: how many match, how many of those read as a sensible time, the first problem, the times. */
+function patternCheck(subjects, pattern) {
+  const re = rowMatcher(pattern);
+  const out = { total: subjects.length, matched: 0, good: 0, problem: null, unmatched: [], times: [] };
+  if (!re) return out;
+  for (const t of subjects) {
+    const parts = matchParts(re, t);
+    if (!parts) { out.unmatched.push(t); continue; }
+    out.matched++;
+    const pr = partProblem(parts);
+    if (pr) { if (!out.problem) out.problem = { ...pr, text: t }; continue; }
+    out.good++;
+    const tm = partsTime(parts);
+    if (tm != null) out.times.push(tm);
+  }
+  return out;
+}
+
+/** A pattern that reads the time out of these texts, or null when none fits.
+ *  Tries the common ways to write a time (with the texts' own prefix and suffix) and keeps the one that reads
+ *  the most texts as sensible times, with the most even steps between them. */
+function suggestPattern(subjects) {
+  const xs = subjects.filter((s) => /\d/.test(s)).slice(0, 500);
+  if (xs.length < 2) return null;
+  const common = (arr, rev) => {
+    const f = (s) => (rev ? [...s].reverse().join('') : s);
+    let p = f(arr[0]);
+    for (const s of arr) { const t = f(s); let i = 0; while (i < p.length && i < t.length && p[i] === t[i]) i++; p = p.slice(0, i); }
+    return rev ? [...p].reverse().join('') : p;
+  };
+  // the fixed text before the first digit and after the last one
+  const pre = common(xs, false).match(/^\D*/)[0].replace(/[{}]/g, '');
+  const suf = common(xs, true).match(/\D*$/)[0].replace(/[{}]/g, '');
+  const cores = ['{h}', '{h}.{m}', '{h}:{m}', '{h}_{m}', '{h}-{m}', '{h},{m}', '{HH}{mm}', '{h}:{m}:{s}', '{h}:{mm} {ampm}', '{h}{ampm}',
+    '{date} {h}:{m}', '{date}T{h}:{m}', '{date} {h}:{m}:{s}', '{date}T{h}:{m}:{s}', '{date}', '{yyyy}{MM}{dd}{HH}{mm}', '{yyyy}{MM}{dd}', '{unix}'];
+  let best = null;
+  cores.forEach((core, order) => {
+    const pat = pre + core + (suf && !/ampm/.test(core) ? suf : '');
+    const c = patternCheck(xs, pat);
+    if (!c.good) return;
+    const ts = [...new Set(c.times)].sort((a, b) => a - b);
+    const gaps = new Set(ts.slice(1).map((t, i) => Math.round((t - ts[i]) / 1000)));
+    const score = [c.good, ts.length, -gaps.size, -order];
+    const i = best ? score.findIndex((v, k) => v !== best.score[k]) : -1;
+    if (!best || (i >= 0 && score[i] > best.score[i])) best = { pat, score };
+  });
+  return best && best.score[0] >= Math.max(2, Math.ceil(xs.length / 2)) ? best.pat : null;
+}
+
 /** True when a pattern names a time part, so it gives each row's time on its own. */
 function patternHasTime(p) {
   const time = new Set(['date', 'unix', 'epoch', ...Object.values(PART_KEYS).flat()]);
@@ -776,9 +869,7 @@ function attrCustomSeries(raw, timeExpr, valueExpr, spacing, match, matchKey) {
     // optional pattern: rows that don't match are skipped; captured parts become variables
     const parts = {};
     if (re) {
-      const subject = isObj
-        ? (matchKey ? getAttr(row, matchKey) : row.key !== undefined ? row.key : getAttr(row, attrTimeKey(row)))
-        : Array.isArray(row) ? row[0] : row;
+      const subject = rowSubject(row, matchKey);
       const mm = subject == null ? null : String(subject).match(re);
       if (!mm) return;
       if (mm.groups) for (const g of Object.keys(mm.groups)) parts[g] = capturedValue(mm.groups[g]);
