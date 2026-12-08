@@ -605,7 +605,7 @@ class NightGraphCard extends HTMLElement {
 
     const infos = c.entities.map((ec, i) => this._entityInfo(ec, i));
     // optional: one Y axis per unit, for entities that don't pick an axis themselves
-    const autoAxes = c.axes_by_unit && kind === 'time' ? unitAxisKeys(c.entities.map((ec, i) => (ec.axis ? null : infos[i].unit || ''))) : [];
+    const autoAxes = c.axes_by_unit && kind === 'time' ? unitAxisKeys(c.entities.map((ec, i) => (ec.axis || ec.hide_in_graph ? null : infos[i].unit || ''))) : [];
     c.entities.forEach((ec, i) => {
       const info = infos[i];
       const s = {
@@ -617,7 +617,9 @@ class NightGraphCard extends HTMLElement {
         color: info.color,
         current: info.current,
         rawState: info.rawState,
-        hidden: !!ec.hidden || this._hiddenRuntime.has(String(i)),
+        hidden: !!ec.hidden || !!ec.hide_in_graph || this._hiddenRuntime.has(String(i)),
+        // shown in the header only: not drawn, not in the legend
+        headerOnly: !!ec.hide_in_graph && !ec.hidden,
         type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
         axis: ec.axis || autoAxes[i] || 'left',
         curve: ec.curve || c.curve,
@@ -794,7 +796,7 @@ class NightGraphCard extends HTMLElement {
     const statesOn = show.states && show.header && (kind === 'time');
     this.$.states.hidden = !statesOn;
     if (statesOn) {
-      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && !s.hidden).map((s) => `
+      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && (!s.hidden || s.headerOnly)).map((s) => `
         <div class="state" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
           <div class="v">${esc(fmtNum(s.current != null ? s.current : lastValue(s.points), s.decimals, model.locale))}<span class="u">${esc(s.unit || '')}</span></div>
           <div class="n"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>
@@ -848,7 +850,7 @@ class NightGraphCard extends HTMLElement {
       return `<div class="li"><span>${esc(fmtNum(hm.min, hm.decimals, L))}</span><span class="grad" style="background:${grad}"></span><span>${esc(fmtNum(hm.max, hm.decimals, L))} ${esc(hm.unit || '')}</span></div>`;
     }
     const total = model.kind === 'pie' ? model.series.filter((s) => !s.hidden && s.value > 0).reduce((a, s) => a + s.value, 0) : 0;
-    return model.series.map((s) => {
+    return model.series.filter((s) => !s.headerOnly).map((s) => {
       const off = this._hiddenRuntime.has(s.id);
       let extra = '';
       if (model.kind === 'pie') {

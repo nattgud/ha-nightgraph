@@ -667,8 +667,9 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('threshold_strength'), l:'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
         ]);
         html += this._sec(`${i}:vis`, 'Visibility', null, [
-          { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
-          { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
+          { p: P('hide_in_graph'), l: 'Only in header (hide in graph)', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hidden },
+          { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hide_in_graph },
+          { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() && !ec.hide_in_graph },
           { p: P('hidden'), l: 'Hidden', t: 'bool' },
         ]);
         html += '</div>';

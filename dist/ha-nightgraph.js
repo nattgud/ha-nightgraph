@@ -1,7 +1,7 @@
-/*! NightGraph v1.8.3 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.8.4 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.8.3';
+const NG_VERSION = '1.8.4';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -3462,7 +3462,7 @@ class NightGraphCard extends HTMLElement {
 
     const infos = c.entities.map((ec, i) => this._entityInfo(ec, i));
     // optional: one Y axis per unit, for entities that don't pick an axis themselves
-    const autoAxes = c.axes_by_unit && kind === 'time' ? unitAxisKeys(c.entities.map((ec, i) => (ec.axis ? null : infos[i].unit || ''))) : [];
+    const autoAxes = c.axes_by_unit && kind === 'time' ? unitAxisKeys(c.entities.map((ec, i) => (ec.axis || ec.hide_in_graph ? null : infos[i].unit || ''))) : [];
     c.entities.forEach((ec, i) => {
       const info = infos[i];
       const s = {
@@ -3474,7 +3474,9 @@ class NightGraphCard extends HTMLElement {
         color: info.color,
         current: info.current,
         rawState: info.rawState,
-        hidden: !!ec.hidden || this._hiddenRuntime.has(String(i)),
+        hidden: !!ec.hidden || !!ec.hide_in_graph || this._hiddenRuntime.has(String(i)),
+        // shown in the header only: not drawn, not in the legend
+        headerOnly: !!ec.hide_in_graph && !ec.hidden,
         type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
         axis: ec.axis || autoAxes[i] || 'left',
         curve: ec.curve || c.curve,
@@ -3651,7 +3653,7 @@ class NightGraphCard extends HTMLElement {
     const statesOn = show.states && show.header && (kind === 'time');
     this.$.states.hidden = !statesOn;
     if (statesOn) {
-      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && !s.hidden).map((s) => `
+      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && (!s.hidden || s.headerOnly)).map((s) => `
         <div class="state" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
           <div class="v">${esc(fmtNum(s.current != null ? s.current : lastValue(s.points), s.decimals, model.locale))}<span class="u">${esc(s.unit || '')}</span></div>
           <div class="n"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>
@@ -3705,7 +3707,7 @@ class NightGraphCard extends HTMLElement {
       return `<div class="li"><span>${esc(fmtNum(hm.min, hm.decimals, L))}</span><span class="grad" style="background:${grad}"></span><span>${esc(fmtNum(hm.max, hm.decimals, L))} ${esc(hm.unit || '')}</span></div>`;
     }
     const total = model.kind === 'pie' ? model.series.filter((s) => !s.hidden && s.value > 0).reduce((a, s) => a + s.value, 0) : 0;
-    return model.series.map((s) => {
+    return model.series.filter((s) => !s.headerOnly).map((s) => {
       const off = this._hiddenRuntime.has(s.id);
       let extra = '';
       if (model.kind === 'pie') {
@@ -4409,8 +4411,9 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('threshold_strength'), l:'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
         ]);
         html += this._sec(`${i}:vis`, 'Visibility', null, [
-          { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
-          { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
+          { p: P('hide_in_graph'), l: 'Only in header (hide in graph)', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hidden },
+          { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hide_in_graph },
+          { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() && !ec.hide_in_graph },
           { p: P('hidden'), l: 'Hidden', t: 'bool' },
         ]);
         html += '</div>';

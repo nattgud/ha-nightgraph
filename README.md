@@ -193,6 +193,7 @@ entities:
 | `threshold_style`, `threshold_outline_width` | Threshold style for this entity (`color` or `outline`) and outline width (override the card values) |
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
+| `hide_in_graph` | Show the value in the header only: the series isn't drawn, and it's left out of the legend, the axes and the brush |
 | `hide_in_brush` | Leave this entity out of the brush overview (in the editor: *Appearance* → *Entities in the brush*) |
 
 ### Attributes
