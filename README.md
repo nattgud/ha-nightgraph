@@ -12,7 +12,7 @@ Fast, good-looking charts for Home Assistant dashboards. NightGraph draws everyt
 - **Mixed charts:** draw each entity as a line, area or bar on the same chart, with a second Y axis on the right.
 - **Bar grouping:** group into 5 min, 15 min, hour, day, week, month or year buckets, using mean (time weighted), min, max, median, first, last, sum, count or delta (for counters/meters). Bars can be stacked.
 - **Thresholds:** dashed lines with labels, shaded bands, threshold-colored lines/bars/gauges/heatmaps.
-- **Interactive:** hover/tap tooltips, drag to zoom (double-click to reset), click the legend to hide series, click a value to open the entity's details.
+- **Interactive:** hover/tap tooltips, zoom by dragging, scroll wheel or pinch (double-click or double-tap to reset), click the legend to hide series, click a value to open the entity's details.
 - **Live:** new states appear instantly without re-fetching.
 - **Extras:** min/max markers, average lines, min/avg/max in the legend, smooth/linear/step curves, dash patterns, neon glow, attributes as series, multiply/offset/invert transforms, calendar periods (today, this week, last month…).
 - Follows your Home Assistant theme (light and dark).
@@ -138,7 +138,8 @@ entities:
 | `color_by_threshold` | `false` | Color lines, bars and heatmaps by threshold |
 | `threshold_strength` | `100` | How strongly threshold colors apply, in percent (0 = entity color, 100 = full threshold color). Can be set per entity. |
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |
-| `zoom` | `true` | Drag to zoom |
+| `zoom` | `true` | Zoom by dragging with the mouse, the scroll wheel or pinching on touch screens. Drag with one finger to pan a zoomed chart, horizontal scroll pans too. Double-click or double-tap resets |
+| `zoom_wheel` | `always` | Scroll wheel zoom: `always`, `ctrl` (only with Ctrl/⌘ held) or `off`. When the chart is fully zoomed out, scrolling down scrolls the page |
 | `animate` | `true` | Entry animations |
 | `transparent` | `false` | No card background |
 | `click_opens_more_info` | `true` | |

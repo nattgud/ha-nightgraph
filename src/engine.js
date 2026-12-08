@@ -23,13 +23,34 @@ class NGChart {
     this._raf = 0;
     this._hit = null; // layout info from last draw for hit-testing
 
+    this._touches = new Map(); // pointerId -> {x, y} for active touch pointers
+    this._pinch = null; // {d0, a, w, tMid}
+    this._pan = null; // {x, a, b, moved}
+    this._gesture = false; // a multi-touch gesture ran: ignore taps until all fingers are up
+    this._lastTap = null; // {t, x, y} for double-tap detection
+
+    canvas._ngChart = this;
     canvas.style.touchAction = 'pan-y';
     canvas.addEventListener('pointermove', (e) => this._onMove(e));
     canvas.addEventListener('pointerdown', (e) => this._onDown(e));
     canvas.addEventListener('pointerup', (e) => this._onUp(e));
-    canvas.addEventListener('pointerleave', () => { if (!this.drag) { this.pointer = null; this.request(); } });
-    canvas.addEventListener('pointercancel', () => { this.drag = null; this.pointer = null; this.request(); });
+    canvas.addEventListener('pointerleave', () => { if (!this.drag && !this._touches.size) { this.pointer = null; this.request(); } });
+    canvas.addEventListener('pointercancel', (e) => this._onCancel(e));
     canvas.addEventListener('dblclick', () => this.resetZoom());
+    canvas.addEventListener('wheel', (e) => this._onWheel(e), { passive: false });
+    NGChart._watchWheel();
+  }
+
+  /** Remember when the wheel was last used outside any chart, so an ongoing page
+   *  scroll keeps scrolling when a chart slides in under the mouse pointer. */
+  static _watchWheel() {
+    if (NGChart._wheelWatched) return;
+    NGChart._wheelWatched = true;
+    NGChart._outsideWheel = 0;
+    window.addEventListener('wheel', (e) => {
+      const path = e.composedPath ? e.composedPath() : [];
+      if (!path.some((n) => n && n._ngChart)) NGChart._outsideWheel = performance.now();
+    }, { capture: true, passive: true });
   }
 
   setSize(w, h) {
@@ -83,16 +104,151 @@ class NGChart {
     return { x: e.clientX - r.left, y: e.clientY - r.top, touch: e.pointerType !== 'mouse' };
   }
 
+  /** Can the current chart zoom at point p (css px)? */
+  _canZoom(p) {
+    const h = this._hit;
+    return !!(h && h.kind === 'time' && this.model && this.model.opt.zoom !== false &&
+      p.x >= h.plot.l && p.x <= h.plot.r && p.y >= h.plot.t && p.y <= h.plot.b);
+  }
+
+  /** The visible time range: [start, end]. */
+  _range() {
+    return this.zoom ? this.zoom.slice() : [this.model.start, this.model.end];
+  }
+
+  /** Set the zoom range, kept inside the chart's full range. Zooming out to the full range resets. */
+  _setZoom(a, b) {
+    const s = this.model.start;
+    const e = this.model.end;
+    const full = e - s;
+    if (!(full > 0)) return;
+    let w = b - a;
+    if (w >= full * 0.999) { this.resetZoom(); return; }
+    const minW = Math.min(full, Math.max(60e3, full / 5000));
+    if (w < minW) {
+      const c = (a + b) / 2;
+      a = c - minW / 2;
+      w = minW;
+    }
+    a = clamp(a, s, e - w);
+    this.zoom = [a, a + w];
+    if (this.onZoom) this.onZoom(this.zoom);
+    this.request();
+  }
+
+  _onWheel(e) {
+    const m = this.model;
+    const h = this._hit;
+    if (!m || !h) return;
+    const mode = m.opt.zoom_wheel;
+    if (mode === false || mode === 'off' || mode === 'false' || mode === 'never') return;
+    if (mode === 'ctrl' && !(e.ctrlKey || e.metaKey)) return;
+    const p = this._pos(e);
+    if (!this._canZoom(p)) return;
+    const now = performance.now();
+    // A page scroll is in progress (it started outside the chart): let it continue.
+    if (!e.ctrlKey && now - NGChart._outsideWheel < 400) {
+      NGChart._outsideWheel = now;
+      return;
+    }
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? this.h : 1;
+    let dx = e.deltaX * unit;
+    let dy = e.deltaY * unit;
+    if (e.shiftKey && !dx) { dx = dy; dy = 0; }
+    const [a, b] = this._range();
+    const w = b - a;
+    if (Math.abs(dx) > Math.abs(dy)) {
+      // horizontal scroll pans a zoomed chart
+      if (!this.zoom) return;
+      e.preventDefault();
+      const shift = (dx / h.plot.w) * w;
+      this._setZoom(a + shift, b + shift);
+      return;
+    }
+    if (!dy) return;
+    if (dy > 0 && !this.zoom) return; // fully zoomed out: let the page scroll
+    e.preventDefault();
+    const f = Math.exp(clamp(dy, -200, 200) * 0.0025);
+    const t = a + ((p.x - h.plot.l) / h.plot.w) * w;
+    this.pointer = p;
+    this._setZoom(t - (t - a) * f, t + (b - t) * f);
+  }
+
+  _onCancel(e) {
+    this._touches.delete(e.pointerId);
+    this._pinch = null;
+    this._pan = null;
+    if (!this._touches.size) this._gesture = false;
+    this.drag = null;
+    this.pointer = null;
+    this.request();
+  }
+
+  /** Start a pinch from the two current touches. */
+  _startPinch() {
+    const h = this._hit;
+    const [p1, p2] = [...this._touches.values()];
+    const [a, b] = this._range();
+    const mid = (p1.x + p2.x) / 2;
+    this._pinch = {
+      d0: Math.max(30, Math.abs(p1.x - p2.x)),
+      w: b - a,
+      tMid: a + ((mid - h.plot.l) / h.plot.w) * (b - a),
+    };
+    this._pan = null;
+    this._gesture = true;
+    this.pointer = null;
+  }
+
   _onMove(e) {
-    this.pointer = this._pos(e);
+    const p = this._pos(e);
+    if (p.touch && this._touches.has(e.pointerId)) {
+      this._touches.set(e.pointerId, p);
+      const h = this._hit;
+      if (this._pinch && this._touches.size >= 2 && h && h.kind === 'time') {
+        const [p1, p2] = [...this._touches.values()];
+        const d = Math.max(30, Math.abs(p1.x - p2.x));
+        const w = this._pinch.w * (this._pinch.d0 / d);
+        const mid = (p1.x + p2.x) / 2;
+        const a = this._pinch.tMid - ((mid - h.plot.l) / h.plot.w) * w;
+        this._setZoom(a, a + w);
+        return;
+      }
+      if (this._pan && h && h.kind === 'time') {
+        const dx = p.x - this._pan.x;
+        if (Math.abs(dx) > 6) this._pan.moved = true;
+        if (this._pan.moved) {
+          const shift = (-dx / h.plot.w) * (this._pan.b - this._pan.a);
+          this.pointer = null;
+          this._setZoom(this._pan.a + shift, this._pan.b + shift);
+          return;
+        }
+      }
+      if (this._gesture) return;
+    }
+    this.pointer = p;
     if (this.drag) this.drag.x1 = this.pointer.x;
     this.request();
   }
 
   _onDown(e) {
     const p = this._pos(e);
-    this.pointer = p;
     const h = this._hit;
+    if (p.touch && h && this._canZoom(p)) {
+      this._touches.set(e.pointerId, p);
+      try { this.canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+      if (this._touches.size === 2) {
+        this._startPinch();
+        this.request();
+        return;
+      }
+      if (this._touches.size === 1 && this.zoom) {
+        const [a, b] = this._range();
+        this._pan = { x: p.x, a, b, moved: false };
+      }
+    }
+    if (this._gesture) return;
+    this.pointer = p;
     if (!h) return;
     if (h.kind === 'time' && !p.touch && e.button === 0 && this.model.opt.zoom !== false &&
         p.x >= h.plot.l && p.x <= h.plot.r && p.y >= h.plot.t && p.y <= h.plot.b) {
@@ -105,6 +261,30 @@ class NGChart {
   _onUp(e) {
     const p = this._pos(e);
     const h = this._hit;
+    if (p.touch && this._touches.has(e.pointerId)) {
+      this._touches.delete(e.pointerId);
+      const panned = this._pan && this._pan.moved;
+      this._pan = null;
+      if (this._touches.size < 2) this._pinch = null;
+      if (this._gesture) {
+        if (!this._touches.size) this._gesture = false;
+        this._lastTap = null;
+        return;
+      }
+      if (panned) {
+        this._lastTap = null;
+        return;
+      }
+      // double-tap resets the zoom
+      const now = performance.now();
+      const lt = this._lastTap;
+      if (lt && now - lt.t < 320 && Math.abs(p.x - lt.x) < 30 && Math.abs(p.y - lt.y) < 30) {
+        this._lastTap = null;
+        this.resetZoom();
+        return;
+      }
+      this._lastTap = { t: now, x: p.x, y: p.y };
+    }
     if (this.drag && h && h.kind === 'time') {
       const a = Math.min(this.drag.x0, this.drag.x1);
       const b = Math.max(this.drag.x0, this.drag.x1);

@@ -18,6 +18,7 @@ const DEFAULTS = {
   curve: 'smooth',
   line_width: 2,
   zoom: true,
+  zoom_wheel: 'always',
   animate: true,
   click_opens_more_info: true,
   color_by_threshold: false,

@@ -500,7 +500,8 @@ class NightGraphCardEditor extends HTMLElement {
     html += this._fields([
       { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },
       { p: 'decimals', l: 'Decimals (all values)', t: 'number', min: 0, max: 6, step: 1 },
-      { p: 'zoom', l: 'Drag to zoom (double-click resets)', t: 'bool', if: () => time },
+      { p: 'zoom', l: 'Zoom (drag, scroll wheel or pinch; double-click/double-tap resets)', t: 'bool', if: () => time, rr: true },
+      { p: 'zoom_wheel', l: 'Scroll wheel zoom', t: 'select', o: [['always', 'Always'], ['ctrl', 'Only with Ctrl / ⌘'], ['off', 'Off']], if: () => time && this._val('zoom') !== false },
       { p: 'animate', l: 'Animations', t: 'bool' },
       { p: 'transparent', l: 'Transparent card background', t: 'bool' },
       { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },
