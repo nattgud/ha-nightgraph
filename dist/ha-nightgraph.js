@@ -1,0 +1,2991 @@
+/*! NightGraph v1.0.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+(() => {
+'use strict';
+const NG_VERSION = '1.0.0';
+// ---- util.js ----
+/* ---------------------------------------------------------------------------
+ * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
+ * ------------------------------------------------------------------------- */
+
+const MIN = 60e3;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+const PALETTE = [
+  '#4cc9f0', '#f72585', '#80ed99', '#ffb703', '#9d4edd', '#fb8500',
+  '#2ec4b6', '#ef476f', '#06d6a0', '#118ab2', '#ffd166', '#c77dff',
+];
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const isNum = (v) => typeof v === 'number' && isFinite(v);
+const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
+
+function getPath(obj, path) {
+  let cur = obj;
+  for (const k of String(path).split('.')) {
+    if (cur == null) return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+/** Set a dotted path. `undefined` deletes the key and prunes empty parent objects. */
+function setPath(obj, path, value) {
+  const keys = String(path).split('.');
+  const stack = [];
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const k = keys[i];
+    const nextIsIndex = /^\d+$/.test(keys[i + 1]);
+    if (cur[k] == null || typeof cur[k] !== 'object') {
+      if (value === undefined) return obj;
+      cur[k] = nextIsIndex ? [] : {};
+    }
+    stack.push([cur, k]);
+    cur = cur[k];
+  }
+  const last = keys[keys.length - 1];
+  if (value === undefined) {
+    if (Array.isArray(cur)) cur[last] = undefined;
+    else delete cur[last];
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const [parent, k] = stack[i];
+      const v = parent[k];
+      if (v && !Array.isArray(v) && typeof v === 'object' && Object.keys(v).length === 0) delete parent[k];
+      else break;
+    }
+  } else {
+    cur[last] = value;
+  }
+  return obj;
+}
+
+/* ----------------------------- colors ---------------------------------- */
+
+let _colorCtx;
+function colorCtx() {
+  if (!_colorCtx) _colorCtx = document.createElement('canvas').getContext('2d');
+  return _colorCtx;
+}
+
+/** Turn config color (hex, rgb(), name, [r,g,b], var(--x)) into something canvas understands. */
+function resolveColor(el, c, fallback) {
+  if (c == null || c === '') return fallback;
+  if (Array.isArray(c)) return `rgb(${c.slice(0, 3).join(',')})`;
+  c = String(c).trim();
+  const m = c.match(/^var\(\s*(--[^,\s)]+)\s*(?:,\s*(.+))?\)$/);
+  if (m) {
+    const v = el ? getComputedStyle(el).getPropertyValue(m[1]).trim() : '';
+    if (v) return resolveColor(el, v, fallback);
+    return m[2] ? resolveColor(el, m[2], fallback) : fallback;
+  }
+  if (/^\d+\s*,\s*\d+\s*,\s*\d+$/.test(c)) return `rgb(${c})`;
+  return c;
+}
+
+const _parsed = new Map();
+function parseColor(c) {
+  if (_parsed.has(c)) return _parsed.get(c);
+  const ctx = colorCtx();
+  ctx.fillStyle = '#000';
+  ctx.fillStyle = c;
+  const s = ctx.fillStyle;
+  let out = [0, 0, 0, 1];
+  if (s[0] === '#') {
+    out = [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16), 1];
+  } else {
+    const mm = s.match(/rgba?\(([^)]+)\)/);
+    if (mm) {
+      const p = mm[1].split(',').map(Number);
+      out = [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+    }
+  }
+  if (_parsed.size > 500) _parsed.clear();
+  _parsed.set(c, out);
+  return out;
+}
+
+function rgba(c, a) {
+  const p = parseColor(c);
+  return `rgba(${p[0]},${p[1]},${p[2]},${+(p[3] * a).toFixed(3)})`;
+}
+
+function mixColor(a, b, t) {
+  const p = parseColor(a);
+  const q = parseColor(b);
+  const f = (i) => Math.round(p[i] + (q[i] - p[i]) * t);
+  return `rgba(${f(0)},${f(1)},${f(2)},${+(p[3] + (q[3] - p[3]) * t).toFixed(3)})`;
+}
+
+/** Interpolate along a list of colors, t in [0,1]. */
+function scaleColor(colors, t) {
+  if (colors.length === 1) return colors[0];
+  t = clamp(isNum(t) ? t : 0, 0, 1) * (colors.length - 1);
+  const i = Math.min(Math.floor(t), colors.length - 2);
+  return mixColor(colors[i], colors[i + 1], t - i);
+}
+
+function toHex(c) {
+  const p = parseColor(c);
+  return '#' + p.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+/** Pick the threshold color for a value (highest threshold whose value <= v). */
+function thresholdColor(thresholds, v, base) {
+  let col = base;
+  if (!thresholds || !isNum(v)) return col;
+  for (const th of thresholds) if (v >= th.value) col = th.color;
+  return col;
+}
+
+/* ----------------------------- numbers --------------------------------- */
+
+const _nf = new Map();
+function numberFormat(locale, opts) {
+  const key = locale + JSON.stringify(opts);
+  let f = _nf.get(key);
+  if (!f) {
+    try { f = new Intl.NumberFormat(locale, opts); } catch (e) { f = new Intl.NumberFormat('en', opts); }
+    _nf.set(key, f);
+  }
+  return f;
+}
+
+function autoDecimals(v) {
+  const a = Math.abs(v);
+  if (a === 0 || a >= 100) return 0;
+  if (a >= 10) return 1;
+  if (a >= 1) return 2;
+  return 3;
+}
+
+function fmtNum(v, decimals, locale) {
+  if (v == null || !isFinite(v)) return '–';
+  const d = decimals == null || decimals === '' ? autoDecimals(v) : +decimals;
+  return numberFormat(locale || 'en', { maximumFractionDigits: d, minimumFractionDigits: 0 }).format(v);
+}
+
+/** Axis tick label: decimals derived from the step, compact notation for huge numbers. */
+function fmtTick(v, step, locale, decimals) {
+  if (Math.abs(v) >= 1e5) {
+    return numberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(v);
+  }
+  let d = decimals;
+  if (d == null || d === '') {
+    d = Math.max(0, Math.ceil(-Math.log10(step) - 1e-9));
+    if (Math.abs(Math.round(step * 10 ** d) - step * 10 ** d) > 1e-6) d++;
+  }
+  return numberFormat(locale, { maximumFractionDigits: d, minimumFractionDigits: d }).format(v);
+}
+
+function niceStep(range, count) {
+  const raw = range / Math.max(1, count);
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / mag;
+  const s = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10;
+  return s * mag;
+}
+
+/** Nice ticks for [min,max]. fixedMin/fixedMax pin the ends. */
+function niceTicks(min, max, count, fixedMin, fixedMax) {
+  if (!isFinite(min) || !isFinite(max)) { min = 0; max = 1; }
+  if (min === max) {
+    const d = Math.abs(min) * 0.1 || 1;
+    if (!isNum(fixedMin)) min -= d;
+    if (!isNum(fixedMax)) max += d;
+  }
+  if (isNum(fixedMin)) min = fixedMin;
+  if (isNum(fixedMax)) max = fixedMax;
+  if (max <= min) max = min + 1;
+  const step = niceStep(max - min, count);
+  const lo = isNum(fixedMin) ? fixedMin : Math.floor(min / step + 1e-9) * step;
+  const hi = isNum(fixedMax) ? fixedMax : Math.ceil(max / step - 1e-9) * step;
+  const ticks = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9; v += step) {
+    ticks.push(+v.toFixed(12));
+  }
+  return { min: lo, max: hi, step, ticks };
+}
+
+/* ------------------------------- time ---------------------------------- */
+
+const _df = new Map();
+function dateFormat(locale, opts) {
+  const key = locale + JSON.stringify(opts);
+  let f = _df.get(key);
+  if (!f) {
+    try { f = new Intl.DateTimeFormat(locale, opts); } catch (e) { f = new Intl.DateTimeFormat('en', opts); }
+    _df.set(key, f);
+  }
+  return f;
+}
+
+function startOfDay(t) { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
+function startOfWeek(t) {
+  const d = new Date(startOfDay(t));
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return d.getTime();
+}
+function startOfMonth(t) { const d = new Date(startOfDay(t)); d.setDate(1); return d.getTime(); }
+function startOfYear(t) { const d = new Date(startOfMonth(t)); d.setMonth(0); return d.getTime(); }
+function addUnit(t, unit, n = 1) {
+  const d = new Date(t);
+  switch (unit) {
+    case '5minute': return t + 5 * MIN * n;
+    case '15minute': return t + 15 * MIN * n;
+    case 'hour': d.setHours(d.getHours() + n); return d.getTime();
+    case 'day': d.setDate(d.getDate() + n); return d.getTime();
+    case 'week': d.setDate(d.getDate() + 7 * n); return d.getTime();
+    case 'month': d.setMonth(d.getMonth() + n); return d.getTime();
+    case 'year': d.setFullYear(d.getFullYear() + n); return d.getTime();
+    default: return t + n * HOUR;
+  }
+}
+function floorUnit(t, unit) {
+  switch (unit) {
+    case '5minute': return Math.floor(t / (5 * MIN)) * 5 * MIN;
+    case '15minute': return Math.floor(t / (15 * MIN)) * 15 * MIN;
+    case 'hour': { const d = new Date(t); d.setMinutes(0, 0, 0); return d.getTime(); }
+    case 'day': return startOfDay(t);
+    case 'week': return startOfWeek(t);
+    case 'month': return startOfMonth(t);
+    case 'year': return startOfYear(t);
+    default: return t;
+  }
+}
+const UNIT_MS = { '5minute': 5 * MIN, '15minute': 15 * MIN, hour: HOUR, day: DAY, week: 7 * DAY, month: 30 * DAY, year: 365 * DAY };
+
+/** Calendar-aligned tick positions for a time range. */
+function timeTicks(start, end, maxTicks) {
+  const span = end - start;
+  const steps = [
+    [MIN, 'ms'], [5 * MIN, 'ms'], [10 * MIN, 'ms'], [15 * MIN, 'ms'], [30 * MIN, 'ms'],
+    [HOUR, 'ms'], [2 * HOUR, 'ms'], [3 * HOUR, 'ms'], [6 * HOUR, 'ms'], [12 * HOUR, 'ms'],
+    [1, 'day'], [2, 'day'], [7, 'week'], [1, 'month'], [3, 'month'], [6, 'month'], [1, 'year'],
+  ];
+  let pick = steps[steps.length - 1];
+  for (const s of steps) {
+    const approx = s[1] === 'ms' ? s[0] : s[0] * UNIT_MS[s[1] === 'week' ? 'day' : s[1]];
+    if (span / approx <= maxTicks) { pick = s; break; }
+  }
+  const ticks = [];
+  const [n, kind] = pick;
+  if (kind === 'ms') {
+    const off = -new Date(start).getTimezoneOffset() * MIN;
+    for (let t = Math.ceil((start + off) / n) * n - off; t <= end && ticks.length < 500; t += n) ticks.push(t);
+    return { ticks, unit: n >= DAY ? 'day' : 'time' };
+  }
+  let t;
+  if (kind === 'day') { t = startOfDay(start); if (t < start) t = addUnit(t, 'day'); }
+  if (kind === 'week') { t = startOfWeek(start); if (t < start) t = addUnit(t, 'week'); }
+  if (kind === 'month') {
+    t = startOfMonth(start);
+    while (t < start || new Date(t).getMonth() % n) t = addUnit(t, 'month');
+  }
+  if (kind === 'year') { t = startOfYear(start); if (t < start) t = addUnit(t, 'year'); }
+  for (; t <= end && ticks.length < 500; t = addUnit(t, kind === 'week' ? 'week' : kind, kind === 'week' ? 1 : n)) ticks.push(t);
+  return { ticks, unit: kind === 'week' ? 'day' : kind };
+}
+
+function fmtTimeTick(t, unit, locale) {
+  const d = new Date(t);
+  if (unit === 'time') {
+    if (d.getHours() === 0 && d.getMinutes() === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
+    return dateFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(d);
+  }
+  if (unit === 'day') return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
+  if (unit === 'month') {
+    return d.getMonth() === 0
+      ? dateFormat(locale, { month: 'short', year: 'numeric' }).format(d)
+      : dateFormat(locale, { month: 'short' }).format(d);
+  }
+  return String(d.getFullYear());
+}
+
+function fmtDateTime(t, locale, unit) {
+  const d = new Date(t);
+  if (unit === 'month') return dateFormat(locale, { month: 'long', year: 'numeric' }).format(d);
+  if (unit === 'year') return String(d.getFullYear());
+  if (unit === 'day' || unit === 'week') return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(d);
+  return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
+}
+
+/* ------------------------- state value parsing ------------------------- */
+
+const ON_STATES = new Set(['on', 'open', 'opening', 'home', 'true', 'detected', 'unlocked', 'playing', 'heat', 'cool', 'heat_cool', 'auto', 'active', 'wet', 'motion', 'occupied', 'problem', 'charging']);
+const OFF_STATES = new Set(['off', 'closed', 'closing', 'not_home', 'away', 'false', 'clear', 'locked', 'idle', 'paused', 'standby', 'inactive', 'dry', 'not_charging']);
+
+function toNumber(s) {
+  if (s == null) return null;
+  if (typeof s === 'number') return isFinite(s) ? s : null;
+  if (typeof s === 'boolean') return s ? 1 : 0;
+  const str = String(s).trim();
+  if (str === '' || str === 'unknown' || str === 'unavailable' || str === 'none') return null;
+  const n = Number(str);
+  if (isFinite(n)) return n;
+  const low = str.toLowerCase();
+  if (ON_STATES.has(low)) return 1;
+  if (OFF_STATES.has(low)) return 0;
+  return null;
+}
+
+function binarySearch(points, t) {
+  // index of last point with p[0] <= t, or -1
+  let lo = 0;
+  let hi = points.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid][0] <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return ans;
+}
+
+function easeOutCubic(t) { return 1 - (1 - t) ** 3; }
+
+// ---- engine.js ----
+/* ---------------------------------------------------------------------------
+ * engine.js — the canvas chart renderer. Written from scratch, no libraries.
+ *
+ * A model describes what to draw:
+ *   kind: 'time' | 'sparkline' | 'gauge' | 'pie' | 'heatmap'
+ *   theme: { text, sub, grid, bg, font }
+ *   locale, opt (normalized card config), series[], start, end, ...
+ * ------------------------------------------------------------------------- */
+
+class NGChart {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.w = 0;
+    this.h = 0;
+    this.model = null;
+    this.pointer = null; // {x, y} css px
+    this.drag = null; // {x0, x1}
+    this.zoom = null; // [t0, t1]
+    this.progress = 1;
+    this.onZoom = null;
+    this.onClickSeries = null;
+    this._raf = 0;
+    this._hit = null; // layout info from last draw for hit-testing
+
+    canvas.style.touchAction = 'pan-y';
+    canvas.addEventListener('pointermove', (e) => this._onMove(e));
+    canvas.addEventListener('pointerdown', (e) => this._onDown(e));
+    canvas.addEventListener('pointerup', (e) => this._onUp(e));
+    canvas.addEventListener('pointerleave', () => { if (!this.drag) { this.pointer = null; this.request(); } });
+    canvas.addEventListener('pointercancel', () => { this.drag = null; this.pointer = null; this.request(); });
+    canvas.addEventListener('dblclick', () => this.resetZoom());
+  }
+
+  setSize(w, h) {
+    w = Math.max(10, Math.floor(w));
+    h = Math.max(10, Math.floor(h));
+    const dpr = window.devicePixelRatio || 1;
+    if (w === this.w && h === this.h && this._dpr === dpr) return;
+    this.w = w;
+    this.h = h;
+    this._dpr = dpr;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.canvas.style.width = w + 'px';
+    this.canvas.style.height = h + 'px';
+    this.request();
+  }
+
+  setModel(model, animate) {
+    this.model = model;
+    if (animate && model.opt.animate !== false) {
+      this.progress = 0;
+      this._animStart = performance.now();
+    }
+    this.request();
+  }
+
+  resetZoom() {
+    if (!this.zoom) return;
+    this.zoom = null;
+    if (this.onZoom) this.onZoom(null);
+    this.request();
+  }
+
+  request() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0;
+      this.draw();
+    });
+  }
+
+  destroy() {
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._raf = 0;
+  }
+
+  /* ------------------------------ events ------------------------------- */
+
+  _pos(e) {
+    const r = this.canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top, touch: e.pointerType !== 'mouse' };
+  }
+
+  _onMove(e) {
+    this.pointer = this._pos(e);
+    if (this.drag) this.drag.x1 = this.pointer.x;
+    this.request();
+  }
+
+  _onDown(e) {
+    const p = this._pos(e);
+    this.pointer = p;
+    const h = this._hit;
+    if (!h) return;
+    if (h.kind === 'time' && !p.touch && e.button === 0 && this.model.opt.zoom !== false &&
+        p.x >= h.plot.l && p.x <= h.plot.r && p.y >= h.plot.t && p.y <= h.plot.b) {
+      this.drag = { x0: p.x, x1: p.x };
+      try { this.canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    }
+    this.request();
+  }
+
+  _onUp(e) {
+    const p = this._pos(e);
+    const h = this._hit;
+    if (this.drag && h && h.kind === 'time') {
+      const a = Math.min(this.drag.x0, this.drag.x1);
+      const b = Math.max(this.drag.x0, this.drag.x1);
+      this.drag = null;
+      if (b - a > 8) {
+        const t0 = h.tAt(clamp(a, h.plot.l, h.plot.r));
+        const t1 = h.tAt(clamp(b, h.plot.l, h.plot.r));
+        if (t1 - t0 > 1000) {
+          this.zoom = [t0, t1];
+          if (this.onZoom) this.onZoom(this.zoom);
+        }
+      } else if (h.hoverSeries && this.onClickSeries) {
+        this.onClickSeries(h.hoverSeries);
+      }
+    } else if (h && h.hoverSeries && this.onClickSeries && !p.touch) {
+      this.onClickSeries(h.hoverSeries);
+    }
+    this.request();
+  }
+
+  /* ------------------------------- draw -------------------------------- */
+
+  draw() {
+    const ctx = this.ctx;
+    const m = this.model;
+    const dpr = this._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, this.w, this.h);
+    if (!m || !this.w || !this.h) return;
+
+    if (this.progress < 1) {
+      const dur = m.opt.animation_duration || 700;
+      this.progress = clamp((performance.now() - this._animStart) / dur, 0, 1);
+      if (this.progress < 1) this.request();
+    }
+    const p = easeOutCubic(this.progress);
+    this._hit = null;
+    ctx.font = `12px ${m.theme.font}`;
+    ctx.textBaseline = 'middle';
+    switch (m.kind) {
+      case 'gauge': this._drawGauges(ctx, m, p); break;
+      case 'pie': this._drawPie(ctx, m, p); break;
+      case 'heatmap': this._drawHeatmap(ctx, m, p); break;
+      case 'sparkline': this._drawTime(ctx, m, p, true); break;
+      default: this._drawTime(ctx, m, p, false);
+    }
+  }
+
+  _font(size, weight = 400) {
+    return `${weight} ${size}px ${this.model.theme.font}`;
+  }
+
+  /* ---------------------------- time chart ----------------------------- */
+
+  _drawTime(ctx, m, prog, spark) {
+    const o = m.opt;
+    const show = o.show;
+    const T = m.theme;
+    const W = this.w;
+    const H = this.h;
+    const x0 = this.zoom ? this.zoom[0] : m.start;
+    const x1 = this.zoom ? this.zoom[1] : m.end;
+    const vis = m.series.filter((s) => !s.hidden && s.points.length);
+    const bars = vis.filter((s) => s.type === 'bar');
+    const stacked = !!o.stacked;
+
+    /* --- y domains --- */
+    const axes = {
+      left: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis || {} },
+      right: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis_right || {} },
+    };
+    const stackAcc = { left: new Map(), right: new Map() };
+    for (const s of vis) {
+      const ax = axes[s.axis === 'right' ? 'right' : 'left'];
+      ax.used = true;
+      const pts = s.points;
+      const iStart = Math.max(0, binarySearch(pts, x0));
+      for (let i = iStart; i < pts.length; i++) {
+        const pt = pts[i];
+        if (pt[0] > x1 && !(s.type !== 'bar' && i > 0 && pts[i - 1][0] < x1)) break;
+        const v = pt[1];
+        if (v == null) continue;
+        if (s.type === 'bar' && stacked) {
+          const acc = stackAcc[s.axis === 'right' ? 'right' : 'left'];
+          const cur = acc.get(pt[0]) || [0, 0];
+          if (v >= 0) cur[0] += v; else cur[1] += v;
+          acc.set(pt[0], cur);
+          ax.min = Math.min(ax.min, cur[1]);
+          ax.max = Math.max(ax.max, cur[0]);
+        } else {
+          if (v < ax.min) ax.min = v;
+          if (v > ax.max) ax.max = v;
+        }
+      }
+      if (s.type === 'bar' || (s.type === 'area' && o.area_from_zero !== false && !isNum(ax.cfg.min))) {
+        ax.min = Math.min(ax.min, 0);
+        ax.max = Math.max(ax.max, 0);
+      }
+    }
+    if (show.thresholds && o.thresholds && o.thresholds.length && o.fit_thresholds) {
+      for (const th of o.thresholds) {
+        axes.left.min = Math.min(axes.left.min, th.value);
+        axes.left.max = Math.max(axes.left.max, th.value);
+      }
+    }
+    if (!axes.left.used && !axes.right.used) axes.left.used = true;
+
+    /* --- layout --- */
+    const fontPx = 11;
+    const showX = show.x_axis && !spark;
+    const showY = show.y_axis && !spark;
+    const top = spark ? Math.min(52, H * 0.45) : 10;
+    const bottom = showX ? 22 : spark ? 2 : 6;
+    const plotH = Math.max(10, H - top - bottom);
+    const tickCount = Math.max(2, Math.floor(plotH / 42));
+    for (const k of ['left', 'right']) {
+      const ax = axes[k];
+      if (!ax.used) continue;
+      let mn = ax.min;
+      let mx = ax.max;
+      if (!isFinite(mn)) { mn = 0; mx = 1; }
+      if (spark) {
+        const pad = (mx - mn) * 0.08 || 1;
+        ax.min = isNum(ax.cfg.min) ? ax.cfg.min : mn - (mn === 0 ? 0 : pad);
+        ax.max = isNum(ax.cfg.max) ? ax.cfg.max : mx + pad;
+        ax.ticks = [];
+        ax.step = 1;
+      } else {
+        const nt = niceTicks(mn, mx, tickCount, ax.cfg.min, ax.cfg.max);
+        Object.assign(ax, nt);
+      }
+      if (ax.max === ax.min) ax.max = ax.min + 1;
+      ctx.font = this._font(fontPx);
+      const unit = ax.cfg.unit ? ' ' + ax.cfg.unit : '';
+      ax.labels = ax.ticks.map((v) => fmtTick(v, ax.step, m.locale, ax.cfg.decimals) + unit);
+      ax.width = showY ? Math.ceil(Math.max(0, ...ax.labels.map((l) => ctx.measureText(l).width))) + 10 : 0;
+    }
+    const plot = {
+      l: axes.left.used && showY ? axes.left.width + 4 : spark ? 0 : 6,
+      r: W - (axes.right.used && showY ? axes.right.width + 4 : spark ? 0 : 6),
+      t: top,
+      b: top + plotH,
+    };
+    plot.w = Math.max(1, plot.r - plot.l);
+    plot.h = plot.b - plot.t;
+    const X = (t) => plot.l + ((t - x0) / (x1 - x0)) * plot.w;
+    const tAt = (x) => x0 + ((x - plot.l) / plot.w) * (x1 - x0);
+    const Y = (ax, v) => plot.b - ((v - ax.min) / (ax.max - ax.min)) * plot.h;
+    const axOf = (s) => axes[s.axis === 'right' ? 'right' : 'left'];
+
+    /* --- grid --- */
+    const gridAx = axes.left.used ? axes.left : axes.right;
+    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / 56)));
+    if (show.grid && !spark) {
+      ctx.strokeStyle = T.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const v of gridAx.ticks) {
+        const y = Math.round(Y(gridAx, v)) + 0.5;
+        ctx.moveTo(plot.l, y);
+        ctx.lineTo(plot.r, y);
+      }
+      ctx.stroke();
+      if (o.grid_vertical !== false) {
+        ctx.save();
+        ctx.strokeStyle = rgba(T.grid, 0.5);
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        for (const t of tt.ticks) {
+          const x = Math.round(X(t)) + 0.5;
+          ctx.moveTo(x, plot.t);
+          ctx.lineTo(x, plot.b);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    /* --- threshold bands --- */
+    const ths = (o.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
+    if (ths.length && show.threshold_bands && axes.left.used) {
+      const ax = axes.left;
+      for (let i = 0; i < ths.length; i++) {
+        const yA = clamp(Y(ax, ths[i].value), plot.t, plot.b);
+        const yB = i + 1 < ths.length ? clamp(Y(ax, ths[i + 1].value), plot.t, plot.b) : plot.t;
+        ctx.fillStyle = rgba(ths[i].color, 0.08);
+        ctx.fillRect(plot.l, yB, plot.w, yA - yB);
+      }
+    }
+
+    const thGradient = (ax, base, alphaTop, alphaBottom) => {
+      const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
+      const stops = [[0, base]];
+      for (const th of ths) {
+        const f = clamp((th.value - ax.min) / (ax.max - ax.min), 0, 1);
+        stops.push([f, th.color]);
+      }
+      let prev = base;
+      for (let i = 0; i < stops.length; i++) {
+        const [f, col] = stops[i];
+        if (i > 0) g.addColorStop(f, rgba(prev, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
+        g.addColorStop(f, rgba(col, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
+        prev = col;
+      }
+      g.addColorStop(1, rgba(prev, alphaBottom == null ? 1 : alphaTop));
+      return g;
+    };
+
+    /* --- clip for animation --- */
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plot.l - 2, plot.t - 6, (plot.w + 4) * (bars.length && bars.length === vis.length ? 1 : prog), plot.h + 12);
+    ctx.clip();
+
+    /* --- bars --- */
+    const hoverT = this.pointer && this.pointer.x >= plot.l && this.pointer.x <= plot.r ? tAt(this.pointer.x) : null;
+    let hoverBucket = null;
+    if (bars.length) {
+      const nGroups = stacked ? 1 : bars.length;
+      const acc = new Map();
+      bars.forEach((s, gi) => {
+        const ax = axOf(s);
+        const base = Y(ax, clamp(0, ax.min, ax.max));
+        for (const pt of s.points) {
+          const [ts, v] = pt;
+          const te = pt[2] || ts + (m.bucketMs || HOUR);
+          if (te < x0 || ts > x1 || v == null) continue;
+          const px0 = X(ts);
+          const px1 = X(te);
+          const slot = px1 - px0;
+          const inner = slot * (o.bar_width != null ? clamp(o.bar_width, 0.05, 1) : 0.78);
+          const bw = Math.max(1, inner / nGroups - (nGroups > 1 && inner / nGroups > 4 ? 1 : 0));
+          const bx = px0 + (slot - inner) / 2 + (stacked ? 0 : gi * (inner / nGroups));
+          let yFrom = base;
+          let yTo;
+          const vv = v * prog;
+          if (stacked) {
+            const key = s.axis + ':' + ts;
+            const cur = acc.get(key) || [0, 0];
+            const from = v >= 0 ? cur[0] : cur[1];
+            yFrom = Y(ax, from);
+            yTo = Y(ax, from + vv);
+            if (v >= 0) cur[0] += vv; else cur[1] += vv;
+            acc.set(key, cur);
+          } else {
+            yTo = Y(ax, vv);
+          }
+          const hovered = hoverT != null && hoverT >= ts && hoverT < te;
+          if (hovered) hoverBucket = [ts, te];
+          let col = s.color;
+          if (o.color_by_threshold && ths.length && ax === axes.left) col = thresholdColor(ths, v, s.color);
+          const yTop = Math.min(yFrom, yTo);
+          const hgt = Math.abs(yTo - yFrom);
+          const g = ctx.createLinearGradient(0, yTop, 0, yTop + Math.max(1, hgt));
+          const a = hoverT != null && !hovered ? 0.55 : 0.95;
+          g.addColorStop(0, rgba(col, a));
+          g.addColorStop(1, rgba(col, a * (o.bar_gradient === false ? 1 : 0.6)));
+          ctx.fillStyle = g;
+          const r = o.bar_radius != null ? +o.bar_radius : Math.min(4, bw / 3);
+          roundRect(ctx, bx, yTop, bw, hgt, v >= 0 ? [r, r, 0, 0] : [0, 0, r, r]);
+          ctx.fill();
+        }
+      });
+    }
+
+    /* --- lines / areas --- */
+    const lineSeries = vis.filter((s) => s.type !== 'bar');
+    for (const s of lineSeries) {
+      const ax = axOf(s);
+      const segs = this._segments(s, X, (v) => Y(ax, v), x0, x1, plot);
+      const curve = s.curve || 'smooth';
+      const lw = s.lineWidth != null ? +s.lineWidth : 2;
+      const useTh = o.color_by_threshold && ths.length && ax === axes.left;
+      if (s.type === 'area' || s.fillOpacity > 0) {
+        const fo = s.fillOpacity != null ? +s.fillOpacity : 0.3;
+        const baseY = Y(ax, clamp(0, ax.min, ax.max));
+        let fill;
+        if (useTh) fill = thGradient(ax, s.color, fo, fo * 0.1);
+        else {
+          fill = ctx.createLinearGradient(0, plot.t, 0, plot.b);
+          fill.addColorStop(0, rgba(s.color, fo));
+          fill.addColorStop(1, rgba(s.color, o.area_gradient === false ? fo : fo * 0.05));
+        }
+        ctx.fillStyle = fill;
+        for (const seg of segs) {
+          if (seg.length < 2) continue;
+          ctx.beginPath();
+          tracePath(ctx, seg, curve, true);
+          ctx.lineTo(seg[seg.length - 1][0], baseY);
+          ctx.lineTo(seg[0][0], baseY);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      if (lw > 0) {
+        ctx.save();
+        ctx.lineWidth = lw;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = useTh ? thGradient(ax, s.color) : s.color;
+        if (s.dash) ctx.setLineDash(String(s.dash).split(/[ ,]+/).map(Number));
+        if (show.glow) { ctx.shadowColor = rgba(s.color, 0.8); ctx.shadowBlur = 10; }
+        for (const seg of segs) {
+          ctx.beginPath();
+          if (seg.length === 1) {
+            ctx.arc(seg[0][0], seg[0][1], lw, 0, Math.PI * 2);
+            ctx.fillStyle = s.color;
+            ctx.fill();
+            continue;
+          }
+          tracePath(ctx, seg, curve, true);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (s.showPoints || (show.points && s.showPoints !== false)) {
+        ctx.fillStyle = T.bg;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = Math.max(1.5, lw * 0.75);
+        for (const seg of segs) {
+          if (seg.length > plot.w / 4) continue;
+          for (const [px, py, real] of seg) {
+            if (!real) continue;
+            ctx.beginPath();
+            ctx.arc(px, py, Math.max(2.5, lw * 1.2), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      }
+    }
+    ctx.restore();
+
+    /* --- threshold lines --- */
+    if (ths.length && show.thresholds && axes.left.used && !spark) {
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1;
+      ctx.font = this._font(10, 600);
+      for (const th of ths) {
+        if (th.value < axes.left.min || th.value > axes.left.max) continue;
+        const y = Math.round(Y(axes.left, th.value)) + 0.5;
+        ctx.strokeStyle = rgba(th.color, 0.85);
+        ctx.beginPath();
+        ctx.moveTo(plot.l, y);
+        ctx.lineTo(plot.r, y);
+        ctx.stroke();
+        if (th.label) {
+          ctx.fillStyle = th.color;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(th.label, plot.r - 4, y - 2);
+        }
+      }
+      ctx.restore();
+    }
+
+    /* --- min / max / average annotations --- */
+    if ((show.min_max || show.average) && prog >= 1 && !spark) {
+      ctx.font = this._font(10, 600);
+      for (const s of lineSeries.concat(bars)) {
+        const ax = axOf(s);
+        let mn = null;
+        let mx = null;
+        let sum = 0;
+        let n = 0;
+        for (const pt of s.points) {
+          if (pt[0] < x0 || pt[0] > x1 || pt[1] == null) continue;
+          if (!mn || pt[1] < mn[1]) mn = pt;
+          if (!mx || pt[1] > mx[1]) mx = pt;
+          sum += pt[1];
+          n++;
+        }
+        if (!n) continue;
+        const unit = s.unit ? ' ' + s.unit : '';
+        if (show.average) {
+          const avg = sum / n;
+          const y = Math.round(Y(ax, avg)) + 0.5;
+          ctx.save();
+          ctx.strokeStyle = rgba(s.color, 0.7);
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(plot.l, y);
+          ctx.lineTo(plot.r, y);
+          ctx.stroke();
+          ctx.restore();
+          this._badge(ctx, plot.l + 4, y, 'ø ' + fmtNum(avg, s.decimals, m.locale) + unit, s.color, 'left', plot);
+        }
+        if (show.min_max) {
+          for (const [pt, up] of [[mx, true], [mn, false]]) {
+            const bx = s.type === 'bar' ? (X(pt[0]) + X(pt[2] || pt[0])) / 2 : X(pt[0]);
+            const by = Y(ax, pt[1]);
+            ctx.fillStyle = s.color;
+            ctx.beginPath();
+            ctx.arc(bx, by, 3, 0, Math.PI * 2);
+            ctx.fill();
+            this._badge(ctx, bx, by + (up ? -11 : 11), fmtNum(pt[1], s.decimals, m.locale) + unit, s.color, 'center', plot);
+          }
+        }
+      }
+    }
+
+    /* --- axes labels --- */
+    ctx.font = this._font(fontPx);
+    ctx.fillStyle = T.sub;
+    if (showY) {
+      ctx.textBaseline = 'middle';
+      if (axes.left.used) {
+        ctx.textAlign = 'right';
+        axes.left.ticks.forEach((v, i) => {
+          const y = Y(axes.left, v);
+          if (y < 4 || y > H - 4) return;
+          ctx.fillText(axes.left.labels[i], plot.l - 6, y);
+        });
+      }
+      if (axes.right.used) {
+        ctx.textAlign = 'left';
+        axes.right.ticks.forEach((v, i) => {
+          const y = Y(axes.right, v);
+          if (y < 4 || y > H - 4) return;
+          ctx.fillText(axes.right.labels[i], plot.r + 6, y);
+        });
+      }
+    }
+    if (showX) {
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'center';
+      let lastR = -Infinity;
+      for (const t of tt.ticks) {
+        const x = X(t);
+        const label = fmtTimeTick(t, tt.unit, m.locale);
+        const w = ctx.measureText(label).width;
+        if (x - w / 2 < lastR + 6 || x - w / 2 < 0 || x + w / 2 > W) continue;
+        ctx.fillText(label, x, plot.b + 6);
+        lastR = x + w / 2;
+      }
+    }
+
+    /* --- sparkline header value --- */
+    if (spark && vis.length) {
+      const s = vis[0];
+      const last = s.current != null ? s.current : lastValue(s.points);
+      ctx.textBaseline = 'alphabetic';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = T.text;
+      const big = clamp(top * 0.62, 16, 34);
+      ctx.font = this._font(big, 600);
+      const txt = fmtNum(last, s.decimals, m.locale);
+      ctx.fillText(txt, 4, big * 0.95);
+      const tw = ctx.measureText(txt).width;
+      ctx.font = this._font(Math.max(11, big * 0.45));
+      ctx.fillStyle = T.sub;
+      if (s.unit) ctx.fillText(s.unit, 8 + tw, big * 0.95);
+      if (vis.length > 1) {
+        ctx.textAlign = 'right';
+        ctx.font = this._font(11);
+        let xx = W - 4;
+        for (let i = vis.length - 1; i >= 1; i--) {
+          const ss = vis[i];
+          const lbl = fmtNum(ss.current != null ? ss.current : lastValue(ss.points), ss.decimals, m.locale) + (ss.unit ? ' ' + ss.unit : '');
+          ctx.fillStyle = ss.color;
+          ctx.fillText(lbl, xx, 14);
+          xx -= ctx.measureText(lbl).width + 12;
+        }
+      }
+    }
+
+    /* --- hover --- */
+    const hit = { kind: 'time', plot, tAt, hoverSeries: null };
+    this._hit = hit;
+    if (this.drag) {
+      const a = clamp(Math.min(this.drag.x0, this.drag.x1), plot.l, plot.r);
+      const b = clamp(Math.max(this.drag.x0, this.drag.x1), plot.l, plot.r);
+      ctx.fillStyle = rgba(T.text, 0.08);
+      ctx.fillRect(a, plot.t, b - a, plot.h);
+      ctx.strokeStyle = rgba(T.text, 0.35);
+      ctx.strokeRect(a + 0.5, plot.t + 0.5, b - a, plot.h);
+      return;
+    }
+    if (hoverT == null || show.tooltip === false || prog < 1 || !this.pointer || this.pointer.y < 0 || this.pointer.y > H) return;
+
+    const items = [];
+    let hx = this.pointer.x;
+    let headerT = hoverT;
+    let headerUnit = 'time';
+    if (hoverBucket) {
+      hx = (X(hoverBucket[0]) + X(hoverBucket[1])) / 2;
+      headerT = hoverBucket[0];
+      headerUnit = m.bucketUnit || 'time';
+    }
+    for (const s of vis) {
+      let pt = null;
+      if (s.type === 'bar') {
+        if (!hoverBucket) continue;
+        pt = s.points.find((p) => p[0] === hoverBucket[0]);
+        if (!pt) continue;
+      } else {
+        const i = binarySearch(s.points, hoverBucket ? hoverBucket[0] + (hoverBucket[1] - hoverBucket[0]) / 2 : hoverT);
+        if (s.curve === 'step' || hoverBucket) pt = s.points[i];
+        else {
+          const a = s.points[i];
+          const b = s.points[i + 1];
+          pt = !a ? b : !b ? a : hoverT - a[0] < b[0] - hoverT ? a : b;
+        }
+        if (!pt || pt[0] > x1) continue;
+      }
+      if (!pt || pt[1] == null) continue;
+      items.push({ s, pt });
+    }
+    if (!items.length) return;
+    ctx.save();
+    ctx.strokeStyle = rgba(T.text, 0.3);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(Math.round(hx) + 0.5, plot.t);
+    ctx.lineTo(Math.round(hx) + 0.5, plot.b);
+    ctx.stroke();
+    ctx.restore();
+    let nearest = null;
+    for (const it of items) {
+      if (it.s.type === 'bar') continue;
+      const ax = axOf(it.s);
+      const px = it.s.curve === 'step' || hoverBucket ? hx : X(it.pt[0]);
+      const py = Y(ax, it.pt[1]);
+      if (py < plot.t - 2 || py > plot.b + 2) continue;
+      ctx.beginPath();
+      ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = T.bg;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = it.s.color;
+      ctx.stroke();
+      const d = Math.abs(py - this.pointer.y);
+      if (!nearest || d < nearest.d) nearest = { d, s: it.s };
+    }
+    hit.hoverSeries = nearest && nearest.d < 24 ? nearest.s : null;
+    if (!hoverBucket && items.length === 1) headerT = items[0].pt[0];
+    const rows = items.map((it) => ({
+      color: it.s.color,
+      label: it.s.name,
+      value: fmtNum(it.pt[1], it.s.decimals, m.locale) + (it.s.unit ? ' ' + it.s.unit : ''),
+    }));
+    if (stacked && bars.length > 1 && hoverBucket) {
+      const tot = items.filter((i) => i.s.type === 'bar').reduce((a, i) => a + i.pt[1], 0);
+      rows.push({ label: 'Total', value: fmtNum(tot, items[0].s.decimals, m.locale) + (bars[0].unit ? ' ' + bars[0].unit : ''), bold: true });
+    }
+    this._tooltip(ctx, hx, this.pointer.y, fmtDateTime(headerT, m.locale, headerUnit), rows);
+  }
+
+  /** Turn series points into pixel segments split at gaps, with min/max decimation. */
+  _segments(s, X, Y, x0, x1, plot) {
+    const pts = s.points;
+    const segs = [];
+    let seg = [];
+    let i = Math.max(0, binarySearch(pts, x0));
+    const step = s.curve === 'step';
+    const decimate = pts.length > plot.w * 2;
+    let bucketX = null;
+    let bMin = null;
+    let bMax = null;
+    let bFirst = null;
+    let bLast = null;
+    const flush = () => {
+      if (bucketX == null) return;
+      const list = [bFirst];
+      const mid = bMin[2] < bMax[2] ? [bMin, bMax] : [bMax, bMin];
+      for (const p of mid) if (p !== list[list.length - 1]) list.push(p);
+      if (bLast !== list[list.length - 1]) list.push(bLast);
+      for (const p of list) seg.push([p[0], p[1], true]);
+      bucketX = null;
+    };
+    for (; i < pts.length; i++) {
+      const [t, v] = pts[i];
+      if (v == null) {
+        flush();
+        if (seg.length) segs.push(seg);
+        seg = [];
+        if (t > x1) break;
+        continue;
+      }
+      const x = X(t);
+      const y = Y(v);
+      if (decimate) {
+        const bx = Math.round(x);
+        if (bx !== bucketX) {
+          flush();
+          bucketX = bx;
+          bMin = bMax = bFirst = bLast = [x, y, i];
+        } else {
+          const p = [x, y, i];
+          if (y < bMin[1]) bMin = p;
+          if (y > bMax[1]) bMax = p;
+          bLast = p;
+        }
+      } else {
+        if (step && seg.length) {
+          seg.push([x, seg[seg.length - 1][1], false]);
+        }
+        seg.push([x, y, true]);
+      }
+      if (t > x1) break;
+    }
+    flush();
+    if (seg.length) segs.push(seg);
+    if (step && decimate) {
+      // add horizontal steps after decimation
+      return segs.map((sg) => {
+        const out = [];
+        for (const p of sg) {
+          if (out.length) out.push([p[0], out[out.length - 1][1], false]);
+          out.push(p);
+        }
+        return out;
+      });
+    }
+    return segs;
+  }
+
+  _badge(ctx, x, y, text, color, align, plot) {
+    ctx.font = this._font(10, 600);
+    const w = ctx.measureText(text).width + 8;
+    let bx = align === 'center' ? x - w / 2 : x;
+    bx = clamp(bx, plot.l, plot.r - w);
+    const by = clamp(y - 8, plot.t - 4, plot.b - 12);
+    ctx.fillStyle = rgba(this.model.theme.bg, 0.85);
+    roundRect(ctx, bx, by, w, 16, 4);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, bx + 4, by + 8.5);
+  }
+
+  _tooltip(ctx, x, y, title, rows) {
+    const T = this.model.theme;
+    ctx.save();
+    ctx.font = this._font(11);
+    let w = ctx.measureText(title).width;
+    ctx.font = this._font(12);
+    for (const r of rows) {
+      ctx.font = this._font(12, r.bold ? 700 : 400);
+      const lw = r.label ? ctx.measureText(r.label).width : 0;
+      ctx.font = this._font(12, 700);
+      const vw = ctx.measureText(r.value).width;
+      w = Math.max(w, (r.color ? 16 : 0) + lw + 16 + vw);
+    }
+    w += 20;
+    const lh = 19;
+    const h = 28 + rows.length * lh;
+    let bx = x + 14;
+    if (bx + w > this.w - 4) bx = x - 14 - w;
+    bx = clamp(bx, 4, Math.max(4, this.w - w - 4));
+    const by = clamp(y - h / 2, 4, Math.max(4, this.h - h - 4));
+    ctx.shadowColor = 'rgba(0,0,0,0.25)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = T.tooltipBg;
+    roundRect(ctx, bx, by, w, h, 8);
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = rgba(T.text, 0.12);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = this._font(11);
+    ctx.fillStyle = T.sub;
+    ctx.fillText(title, bx + 10, by + 14);
+    rows.forEach((r, i) => {
+      const ry = by + 14 + lh * (i + 1);
+      let tx = bx + 10;
+      if (r.color) {
+        ctx.fillStyle = r.color;
+        roundRect(ctx, tx, ry - 5, 10, 10, 3);
+        ctx.fill();
+        tx += 16;
+      }
+      ctx.font = this._font(12, r.bold ? 700 : 400);
+      ctx.fillStyle = T.text;
+      if (r.label) ctx.fillText(r.label, tx, ry);
+      ctx.font = this._font(12, 700);
+      ctx.textAlign = 'right';
+      ctx.fillText(r.value, bx + w - 10, ry);
+      ctx.textAlign = 'left';
+    });
+    ctx.restore();
+  }
+
+  /* ------------------------------- gauge ------------------------------- */
+
+  _drawGauges(ctx, m, prog) {
+    const vis = m.series.filter((s) => !s.hidden);
+    const n = vis.length;
+    if (!n) return;
+    const g = m.opt.gauge || {};
+    const W = this.w;
+    const H = this.h;
+    let cols = n;
+    while (cols > 1 && W / cols < 120) cols--;
+    const rows = Math.ceil(n / cols);
+    const cw = W / cols;
+    const ch = H / rows;
+    const T = m.theme;
+    const ths = (m.opt.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
+    const a0 = Math.PI * 0.75;
+    const a1 = Math.PI * 2.25;
+    this._hit = { kind: 'gauge', hoverSeries: null };
+
+    vis.forEach((s, i) => {
+      const cx = (i % cols) * cw + cw / 2;
+      const cyCell = Math.floor(i / cols) * ch;
+      const R = Math.max(10, Math.min(cw / 2 - 8, (ch - 14) / 1.75));
+      const cy = cyCell + 8 + R;
+      const th = Math.max(4, R * (g.thickness != null ? g.thickness : 0.16));
+      const min = isNum(s.min) ? s.min : isNum(g.min) ? g.min : 0;
+      const max = isNum(s.max) ? s.max : isNum(g.max) ? g.max : 100;
+      const v = s.value;
+      const f = isNum(v) ? clamp((v - min) / (max - min || 1), 0, 1) * prog : 0;
+      const ang = a0 + (a1 - a0) * f;
+
+      ctx.lineCap = g.rounded === false ? 'butt' : 'round';
+      ctx.lineWidth = th;
+      // track
+      if (ths.length && g.show_segments !== false) {
+        for (let k = 0; k < ths.length; k++) {
+          const fa = clamp((ths[k].value - min) / (max - min || 1), 0, 1);
+          const fb = k + 1 < ths.length ? clamp((ths[k + 1].value - min) / (max - min || 1), 0, 1) : 1;
+          if (k === 0 && fa > 0) {
+            ctx.strokeStyle = rgba(T.grid, 1);
+            ctx.beginPath();
+            ctx.arc(cx, cy, R, a0, a0 + (a1 - a0) * fa);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = rgba(ths[k].color, 0.3);
+          ctx.beginPath();
+          ctx.arc(cx, cy, R, a0 + (a1 - a0) * fa, a0 + (a1 - a0) * fb);
+          ctx.stroke();
+        }
+      } else {
+        ctx.strokeStyle = T.grid;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, a0, a1);
+        ctx.stroke();
+      }
+      // value arc
+      const col = thresholdColor(ths, v, s.color);
+      if (isNum(v) && f > 0) {
+        const gr = ctx.createLinearGradient(cx - R, cy, cx + R, cy);
+        gr.addColorStop(0, rgba(col, 0.75));
+        gr.addColorStop(1, col);
+        ctx.strokeStyle = g.gradient === false ? col : gr;
+        if (m.opt.show.glow) { ctx.shadowColor = rgba(col, 0.7); ctx.shadowBlur = 12; }
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, a0, Math.max(a0 + 0.001, ang));
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+      }
+      // needle
+      if (g.needle) {
+        const nl = R - th * 0.2;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(ang);
+        ctx.fillStyle = T.text;
+        ctx.beginPath();
+        ctx.moveTo(nl, 0);
+        ctx.lineTo(0, -Math.max(2.5, th * 0.25));
+        ctx.lineTo(-th * 0.6, 0);
+        ctx.lineTo(0, Math.max(2.5, th * 0.25));
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(4, th * 0.4), 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.restore();
+      }
+      // text
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const vs = clamp(R * 0.38, 12, 44);
+      const valueY = g.needle ? cy + R * 0.42 : cy;
+      const shown = isNum(v) ? min + (v - min) * prog : v;
+      ctx.font = this._font(vs, 600);
+      ctx.fillStyle = T.text;
+      const txt = isNum(v) ? fmtNum(shown, s.decimals, m.locale) : (s.rawState || '–');
+      ctx.fillText(txt, cx, valueY);
+      if (s.unit) {
+        ctx.font = this._font(Math.max(10, vs * 0.38));
+        ctx.fillStyle = T.sub;
+        ctx.fillText(s.unit, cx, valueY + vs * 0.7);
+      }
+      ctx.font = this._font(10);
+      ctx.fillStyle = T.sub;
+      const ex = R * Math.cos(a0);
+      const ey = R * Math.sin(a0) + th + 4;
+      if (g.show_min_max !== false) {
+        ctx.fillText(fmtNum(min, null, m.locale), cx + ex, cy + ey);
+        ctx.fillText(fmtNum(max, null, m.locale), cx - ex, cy + ey);
+      }
+      if (s.name && g.show_name !== false) {
+        ctx.font = this._font(clamp(R * 0.17, 11, 15), 500);
+        ctx.fillStyle = T.text;
+        ctx.fillText(ellipsis(ctx, s.name, cw - 16), cx, Math.min(cyCell + ch - 9, cy + R * 0.78 + 4));
+      }
+      if (this.pointer && Math.hypot(this.pointer.x - cx, this.pointer.y - cy) < R + th) this._hit.hoverSeries = s;
+    });
+  }
+
+  /* -------------------------------- pie -------------------------------- */
+
+  _drawPie(ctx, m, prog) {
+    const vis = m.series.filter((s) => !s.hidden && isNum(s.value) && s.value > 0);
+    const T = m.theme;
+    const W = this.w;
+    const H = this.h;
+    const total = vis.reduce((a, s) => a + s.value, 0);
+    const cx = W / 2;
+    const cy = H / 2;
+    const R = Math.max(10, Math.min(W, H) / 2 - 10);
+    const donut = m.donut;
+    const inner = donut ? R * clamp(m.opt.donut_width != null ? 1 - m.opt.donut_width : 0.62, 0, 0.95) : 0;
+    this._hit = { kind: 'pie', hoverSeries: null };
+    if (!total) {
+      ctx.strokeStyle = T.grid;
+      ctx.lineWidth = donut ? R - inner : 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, donut ? (R + inner) / 2 : R, 0, Math.PI * 2);
+      ctx.stroke();
+      return;
+    }
+    let hover = null;
+    if (this.pointer) {
+      const dx = this.pointer.x - cx;
+      const dy = this.pointer.y - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= R + 6 && dist >= inner) {
+        let a = Math.atan2(dy, dx) + Math.PI / 2;
+        if (a < 0) a += Math.PI * 2;
+        let acc = 0;
+        for (const s of vis) {
+          const sw = (s.value / total) * Math.PI * 2;
+          if (a >= acc && a < acc + sw) { hover = s; break; }
+          acc += sw;
+        }
+      }
+    }
+    this._hit.hoverSeries = hover;
+    let a = -Math.PI / 2;
+    const full = Math.PI * 2 * prog;
+    const gap = vis.length > 1 ? Math.min(0.03, 1 / R) : 0;
+    for (const s of vis) {
+      const sw = (s.value / total) * full;
+      const mid = a + sw / 2;
+      const off = s === hover ? 6 : 0;
+      const ox = Math.cos(mid) * off;
+      const oy = Math.sin(mid) * off;
+      ctx.beginPath();
+      const g0 = a + (sw > gap * 2 ? gap : 0);
+      const g1 = a + sw - (sw > gap * 2 ? gap : 0);
+      ctx.arc(cx + ox, cy + oy, R, g0, g1);
+      if (inner > 0) ctx.arc(cx + ox, cy + oy, inner, g1, g0, true);
+      else ctx.lineTo(cx + ox, cy + oy);
+      ctx.closePath();
+      ctx.fillStyle = hover && s !== hover ? rgba(s.color, 0.55) : s.color;
+      ctx.fill();
+      if (m.opt.show.pie_labels !== false && prog >= 1 && sw > 0.32) {
+        const pct = (s.value / total) * 100;
+        const rr = inner > 0 ? (R + inner) / 2 : R * 0.62;
+        ctx.font = this._font(clamp((R - inner) * 0.22, 10, 14), 700);
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.shadowColor = 'rgba(0,0,0,0.45)';
+        ctx.shadowBlur = 3;
+        ctx.fillText(fmtNum(pct, pct < 10 ? 1 : 0, m.locale) + '%', cx + ox + Math.cos(mid) * rr, cy + oy + Math.sin(mid) * rr);
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+      }
+      a += sw;
+    }
+    if (donut && inner > 24) {
+      const s = hover;
+      const units = new Set(vis.map((x) => x.unit || ''));
+      const unit = s ? s.unit : units.size === 1 ? [...units][0] : '';
+      const val = s ? s.value : total;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const fs = clamp(inner * 0.36, 12, 34);
+      ctx.font = this._font(fs, 600);
+      ctx.fillStyle = T.text;
+      ctx.fillText(fmtNum(val, s ? s.decimals : vis[0].decimals, m.locale), cx, cy - fs * 0.15);
+      ctx.font = this._font(Math.max(10, fs * 0.38));
+      ctx.fillStyle = T.sub;
+      const sub = s ? s.name : (m.opt.donut_label || 'Total');
+      ctx.fillText(ellipsis(ctx, (unit ? unit + ' · ' : '') + sub, inner * 1.7), cx, cy + fs * 0.62);
+    } else if (hover && this.pointer) {
+      this._tooltip(ctx, this.pointer.x, this.pointer.y, hover.name, [{
+        color: hover.color,
+        label: fmtNum((hover.value / total) * 100, 1, m.locale) + '%',
+        value: fmtNum(hover.value, hover.decimals, m.locale) + (hover.unit ? ' ' + hover.unit : ''),
+      }]);
+    }
+  }
+
+  /* ------------------------------ heatmap ------------------------------ */
+
+  _drawHeatmap(ctx, m, prog) {
+    const T = m.theme;
+    const hm = m.heatmap;
+    const W = this.w;
+    const H = this.h;
+    this._hit = { kind: 'heatmap', hoverSeries: null };
+    if (!hm || !hm.days.length) return;
+    const nDays = hm.days.length;
+    const rowsN = hm.rows;
+    const left = 30;
+    const bottom = 20;
+    const top = 4;
+    const plot = { l: left, t: top, r: W - 4, b: H - bottom };
+    const cw = (plot.r - plot.l) / nDays;
+    const rh = (plot.b - plot.t) / rowsN;
+    const gap = cw > 6 && rh > 6 ? 1.5 : 0;
+    const colors = hm.colors;
+    const ths = (m.opt.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
+    const useTh = m.opt.color_by_threshold && ths.length;
+    const span = hm.max - hm.min || 1;
+    let hover = null;
+    if (this.pointer) {
+      const ci = Math.floor((this.pointer.x - plot.l) / cw);
+      const ri = Math.floor((this.pointer.y - plot.t) / rh);
+      if (ci >= 0 && ci < nDays && ri >= 0 && ri < rowsN) hover = [ci, ri];
+    }
+    for (let d = 0; d < nDays; d++) {
+      for (let r = 0; r < rowsN; r++) {
+        const v = hm.cells[d][r];
+        const x = plot.l + d * cw;
+        const y = plot.t + r * rh;
+        let col;
+        if (v == null) col = rgba(T.grid, 0.5);
+        else if (useTh) col = thresholdColor(ths, v, colors[0]);
+        else col = scaleColor(colors, (v - hm.min) / span);
+        const a = clamp(prog * 1.6 - (d / nDays) * 0.6, 0, 1);
+        ctx.fillStyle = a < 1 ? rgba(col, a) : col;
+        const rr = Math.min(3, cw / 4, rh / 4);
+        roundRect(ctx, x + gap / 2, y + gap / 2, Math.max(0.5, cw - gap), Math.max(0.5, rh - gap), rr);
+        ctx.fill();
+        if (hover && hover[0] === d && hover[1] === r) {
+          ctx.strokeStyle = T.text;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+    }
+    // y labels (hours)
+    ctx.font = this._font(10);
+    ctx.fillStyle = T.sub;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const every = Math.max(1, Math.ceil(14 / rh));
+    const nice = [1, 2, 3, 4, 6, 8, 12].find((k) => k >= every) || 12;
+    for (let r = 0; r < rowsN; r += nice) {
+      ctx.fillText(hm.rowLabel(r), plot.l - 5, plot.t + r * rh + rh / 2);
+    }
+    // x labels (days)
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    let lastR = -Infinity;
+    for (let d = 0; d < nDays; d++) {
+      const label = hm.colLabel(hm.days[d], cw);
+      const w = ctx.measureText(label).width;
+      const x = plot.l + d * cw + cw / 2;
+      if (x - w / 2 < lastR + 6 || x + w / 2 > W) continue;
+      ctx.fillText(label, x, plot.b + 5);
+      lastR = x + w / 2;
+    }
+    if (hover && m.opt.show.tooltip !== false) {
+      const [d, r] = hover;
+      const v = hm.cells[d][r];
+      const title = hm.cellTitle(hm.days[d], r);
+      const x = plot.l + d * cw + cw / 2;
+      const y = plot.t + r * rh + rh / 2;
+      this._tooltip(ctx, x, y, title, [{
+        color: v == null ? null : useTh ? thresholdColor(ths, v, colors[0]) : scaleColor(colors, (v - hm.min) / span),
+        label: hm.name,
+        value: v == null ? 'no data' : fmtNum(v, hm.decimals, m.locale) + (hm.unit ? ' ' + hm.unit : ''),
+      }]);
+    }
+  }
+}
+
+/* ------------------------------ drawing utils ---------------------------- */
+
+function roundRect(ctx, x, y, w, h, r) {
+  const rs = Array.isArray(r) ? r : [r, r, r, r];
+  const m = Math.min(Math.abs(w), Math.abs(h)) / 2;
+  const [tl, tr, br, bl] = rs.map((v) => Math.max(0, Math.min(v || 0, m)));
+  ctx.beginPath();
+  ctx.moveTo(x + tl, y);
+  ctx.lineTo(x + w - tr, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + tr);
+  ctx.lineTo(x + w, y + h - br);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+  ctx.lineTo(x + bl, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - bl);
+  ctx.lineTo(x, y + tl);
+  ctx.quadraticCurveTo(x, y, x + tl, y);
+  ctx.closePath();
+}
+
+/** Draw a path through pixel points: linear, step (already expanded) or monotone cubic. */
+function tracePath(ctx, pts, curve, move) {
+  const n = pts.length;
+  if (move) ctx.moveTo(pts[0][0], pts[0][1]);
+  else ctx.lineTo(pts[0][0], pts[0][1]);
+  if (curve !== 'smooth' || n < 3) {
+    for (let i = 1; i < n; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    return;
+  }
+  // Fritsch–Carlson monotone cubic interpolation: smooth without overshoot.
+  const dx = new Array(n - 1);
+  const ms = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = pts[i + 1][0] - pts[i][0];
+    ms[i] = dx[i] === 0 ? 0 : (pts[i + 1][1] - pts[i][1]) / dx[i];
+  }
+  const tg = new Array(n);
+  tg[0] = ms[0];
+  tg[n - 1] = ms[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (ms[i - 1] * ms[i] <= 0 || dx[i - 1] === 0 || dx[i] === 0) tg[i] = 0;
+    else {
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      tg[i] = (w1 + w2) / (w1 / ms[i - 1] + w2 / ms[i]);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    ctx.bezierCurveTo(
+      pts[i][0] + h, pts[i][1] + tg[i] * h,
+      pts[i + 1][0] - h, pts[i + 1][1] - tg[i + 1] * h,
+      pts[i + 1][0], pts[i + 1][1],
+    );
+  }
+}
+
+function lastValue(points) {
+  for (let i = points.length - 1; i >= 0; i--) if (points[i][1] != null) return points[i][1];
+  return null;
+}
+
+function ellipsis(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let s = text;
+  while (s.length > 1 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
+  return s + '…';
+}
+
+// ---- data.js ----
+/* ---------------------------------------------------------------------------
+ * data.js — fetching history & long-term statistics from Home Assistant and
+ * turning them into numeric series / buckets.
+ * ------------------------------------------------------------------------- */
+
+const STAT_TYPES = ['mean', 'min', 'max', 'sum', 'state', 'change'];
+const AGGREGATES = ['mean', 'min', 'max', 'sum', 'first', 'last', 'delta', 'count', 'median'];
+
+/** Parse a history entry (compressed or full format) into [t, value]. */
+function historyEntry(e, attribute) {
+  const t = e.lu != null ? e.lu * 1000
+    : e.lc != null ? e.lc * 1000
+      : Date.parse(e.last_updated || e.last_changed);
+  let raw;
+  if (attribute) {
+    const attrs = e.a || e.attributes;
+    raw = attrs ? attrs[attribute] : undefined;
+  } else {
+    raw = e.s !== undefined ? e.s : e.state;
+  }
+  return [t, raw];
+}
+
+async function fetchHistory(hass, ids, start, end, withAttributes) {
+  if (!ids.length) return {};
+  return hass.callWS({
+    type: 'history/history_during_period',
+    start_time: new Date(start).toISOString(),
+    end_time: new Date(end).toISOString(),
+    entity_ids: ids,
+    minimal_response: !withAttributes,
+    no_attributes: !withAttributes,
+    significant_changes_only: false,
+    include_start_time_state: true,
+  });
+}
+
+async function fetchStatistics(hass, ids, start, end, period, types) {
+  if (!ids.length) return {};
+  return hass.callWS({
+    type: 'recorder/statistics_during_period',
+    start_time: new Date(start).toISOString(),
+    end_time: new Date(end).toISOString(),
+    statistic_ids: ids,
+    period,
+    types,
+  });
+}
+
+const _metaCache = new Map();
+async function fetchStatisticsMeta(hass, ids) {
+  const missing = ids.filter((id) => !_metaCache.has(id));
+  if (missing.length) {
+    try {
+      const res = await hass.callWS({ type: 'recorder/get_statistics_metadata', statistic_ids: missing });
+      for (const id of missing) _metaCache.set(id, null);
+      for (const m of res || []) _metaCache.set(m.statistic_id, m);
+    } catch (e) {
+      for (const id of missing) _metaCache.set(id, null);
+    }
+  }
+  const out = {};
+  for (const id of ids) out[id] = _metaCache.get(id);
+  return out;
+}
+
+function statTime(v) {
+  return typeof v === 'number' ? (v < 1e11 ? v * 1000 : v) : Date.parse(v);
+}
+
+/** Convert statistics rows into [start, value, end] points. */
+function statPoints(rows, type) {
+  const out = [];
+  for (const r of rows || []) {
+    let v = r[type];
+    if (v === undefined && type === 'change' && r.sum !== undefined) v = null;
+    out.push([statTime(r.start), v == null ? null : +v, statTime(r.end)]);
+  }
+  // derive "change" from sum if the backend doesn't provide it
+  if (type === 'change' && rows && rows.length && rows[0].change === undefined && rows[0].sum !== undefined) {
+    for (let i = 0; i < out.length; i++) {
+      const cur = rows[i].sum;
+      const prev = i > 0 ? rows[i - 1].sum : null;
+      out[i][1] = cur != null && prev != null ? cur - prev : null;
+    }
+  }
+  return out;
+}
+
+/** Calendar buckets [start,end) covering a range. */
+function makeBuckets(start, end, unit) {
+  const out = [];
+  let t = floorUnit(start, unit);
+  let guard = 0;
+  while (t < end && guard++ < 20000) {
+    const n = addUnit(t, unit);
+    out.push([t, n]);
+    t = n;
+  }
+  return out;
+}
+
+/**
+ * Aggregate a step-function series (HA states hold their value until the next change)
+ * into buckets. `mean` is time-weighted.
+ */
+function aggregateBuckets(points, buckets, func, now) {
+  const res = [];
+  let i = 0;
+  const n = points.length;
+  for (const [bs, be] of buckets) {
+    if (bs > now) { res.push([bs, null, be]); continue; }
+    const bEnd = Math.min(be, now);
+    // advance to last point <= bs
+    while (i + 1 < n && points[i + 1][0] <= bs) i++;
+    const startVal = points[i] && points[i][0] <= bs ? points[i][1] : null;
+    const inside = [];
+    let j = i;
+    while (j < n && points[j][0] < bEnd) {
+      if (points[j][0] >= bs) inside.push(points[j]);
+      j++;
+    }
+    let v = null;
+    if (func === 'mean') {
+      let acc = 0;
+      let dur = 0;
+      let curT = bs;
+      let curV = startVal;
+      for (const p of inside) {
+        if (curV != null && p[0] > curT) { acc += curV * (p[0] - curT); dur += p[0] - curT; }
+        curT = Math.max(curT, p[0]);
+        curV = p[1];
+      }
+      if (curV != null && bEnd > curT) { acc += curV * (bEnd - curT); dur += bEnd - curT; }
+      v = dur > 0 ? acc / dur : null;
+    } else {
+      const vals = inside.map((p) => p[1]).filter((x) => x != null);
+      const withStart = startVal != null ? [startVal, ...vals] : vals;
+      switch (func) {
+        case 'min': v = withStart.length ? Math.min(...withStart) : null; break;
+        case 'max': v = withStart.length ? Math.max(...withStart) : null; break;
+        case 'sum': v = vals.length ? vals.reduce((a, b) => a + b, 0) : null; break;
+        case 'count': v = vals.length; break;
+        case 'first': v = withStart.length ? withStart[0] : null; break;
+        case 'last': v = withStart.length ? withStart[withStart.length - 1] : null; break;
+        case 'median': {
+          const s = withStart.slice().sort((a, b) => a - b);
+          v = s.length ? (s.length % 2 ? s[(s.length - 1) / 2] : (s[s.length / 2 - 1] + s[s.length / 2]) / 2) : null;
+          break;
+        }
+        case 'delta': {
+          // increase within bucket, robust to meter resets
+          let prev = startVal;
+          let d = 0;
+          let any = false;
+          for (const x of vals) {
+            if (prev != null) { d += x >= prev ? x - prev : x; any = true; }
+            prev = x;
+          }
+          v = any ? d : startVal != null ? 0 : null;
+          break;
+        }
+        default: v = null;
+      }
+    }
+    res.push([bs, v, be]);
+    i = Math.max(0, j - 1);
+  }
+  return res;
+}
+
+/** Pick a sensible bucket size for a time span. */
+function autoPeriod(spanMs, forBars) {
+  if (spanMs <= (forBars ? 3 : 8) * HOUR) return '5minute';
+  if (spanMs <= 3 * DAY) return 'hour';
+  if (spanMs <= 92 * DAY) return 'day';
+  if (spanMs <= 370 * DAY) return forBars ? 'month' : 'week';
+  return 'month';
+}
+
+function statPeriod(unit) {
+  // statistics API supports 5minute, hour, day, week, month
+  return unit === '15minute' ? '5minute' : unit === 'year' ? 'month' : unit;
+}
+
+// ---- card.js ----
+/* ---------------------------------------------------------------------------
+ * card.js — the <nightgraph-card> Lovelace card.
+ * ------------------------------------------------------------------------- */
+
+const CHART_TYPES = ['line', 'area', 'bar', 'sparkline', 'gauge', 'pie', 'donut', 'heatmap'];
+
+const DEFAULTS = {
+  chart_type: 'line',
+  span: 'rolling',
+  hours_to_show: 24,
+  source: 'history',
+  period: 'auto',
+  stat_type: 'auto',
+  aggregate: 'auto',
+  height: 200,
+  refresh_interval: 0,
+  stacked: false,
+  curve: 'smooth',
+  line_width: 2,
+  zoom: true,
+  animate: true,
+  click_opens_more_info: true,
+  color_by_threshold: false,
+  thresholds: [],
+  show: {
+    header: true,
+    states: true,
+    legend: true,
+    legend_position: 'bottom',
+    legend_values: false,
+    tooltip: true,
+    grid: true,
+    x_axis: true,
+    y_axis: true,
+    points: false,
+    min_max: false,
+    average: false,
+    thresholds: true,
+    threshold_bands: false,
+    glow: false,
+    pie_labels: true,
+  },
+  y_axis: {},
+  y_axis_right: {},
+  gauge: { min: 0, max: 100, needle: false },
+  heatmap: { scheme: 'mono' },
+};
+
+const HEATMAP_SCHEMES = {
+  thermal: ['#2b83ba', '#abdda4', '#ffffbf', '#fdae61', '#d7191c'],
+  viridis: ['#440154', '#3b528b', '#21918c', '#5ec962', '#fde725'],
+  night: ['#0b132b', '#3a0ca3', '#7209b7', '#f72585', '#ffd166'],
+  ocean: ['#03045e', '#0077b6', '#00b4d8', '#90e0ef', '#caf0f8'],
+  fire: ['#200000', '#6a040f', '#d00000', '#f48c06', '#ffba08'],
+};
+
+function deepMerge(base, over) {
+  const out = Array.isArray(base) ? base.slice() : { ...base };
+  for (const k of Object.keys(over || {})) {
+    const v = over[k];
+    if (v && typeof v === 'object' && !Array.isArray(v) && base && typeof base[k] === 'object' && !Array.isArray(base[k])) {
+      out[k] = deepMerge(base[k], v);
+    } else if (v !== undefined && v !== null && v !== '') {
+      out[k] = v;
+    }
+  }
+  return out;
+}
+
+function normalizeEntities(list) {
+  return (list || []).map((e) => (typeof e === 'string' ? { entity: e } : { ...e })).filter((e) => e && e.entity);
+}
+
+const CARD_CSS = `
+:host { display: block; }
+ha-card { height: 100%; display: flex; flex-direction: column; overflow: hidden; box-sizing: border-box; padding: 12px 12px 10px; }
+ha-card.transparent { background: none; box-shadow: none; border: none; }
+.header { display: flex; align-items: center; gap: 8px; }
+.header[hidden], .states[hidden], .legend[hidden] { display: none; }
+.title { flex: 1; font-size: var(--ha-card-header-font-size, 16px); font-weight: 500; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; line-height: 28px; }
+.reset { border: none; cursor: pointer; font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px; color: var(--primary-text-color); background: var(--secondary-background-color, rgba(127,127,127,.18)); }
+.reset[hidden] { display: none; }
+.states { display: flex; flex-wrap: wrap; gap: 2px 20px; margin: 0 0 6px; }
+.state { cursor: pointer; min-width: 0; }
+.state .v { font-size: 24px; font-weight: 500; color: var(--primary-text-color); line-height: 1.2; white-space: nowrap; }
+.state .u { font-size: 14px; color: var(--secondary-text-color); margin-left: 2px; font-weight: 400; }
+.state .n { font-size: 12px; color: var(--secondary-text-color); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+.chart { position: relative; flex: 1 1 auto; min-height: var(--ng-height, 200px); }
+canvas { position: absolute; left: 0; top: 0; display: block; -webkit-tap-highlight-color: transparent; }
+.msg { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 8px; color: var(--secondary-text-color); font-size: 13px; pointer-events: none; }
+.msg[hidden] { display: none; }
+.legend { display: flex; flex-wrap: wrap; justify-content: center; gap: 4px 14px; margin-top: 8px; font-size: 12px; color: var(--secondary-text-color); }
+.legend.top { margin: 0 0 8px; }
+.li { display: flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; padding: 2px 0; }
+.li.off { opacity: .4; }
+.li.off .ln { text-decoration: line-through; }
+.li b { color: var(--primary-text-color); font-weight: 500; }
+.sw { width: 14px; height: 4px; border-radius: 2px; flex: none; }
+.sw.bar, .sw.box { width: 10px; height: 10px; border-radius: 3px; }
+.grad { width: 90px; height: 8px; border-radius: 4px; }
+`;
+
+class NightGraphCard extends HTMLElement {
+  static getConfigElement() {
+    return document.createElement('nightgraph-card-editor');
+  }
+
+  static getStubConfig(hass) {
+    const ids = Object.keys((hass && hass.states) || {});
+    const numeric = ids.filter((id) => {
+      const s = hass.states[id];
+      return id.startsWith('sensor.') && s.attributes && s.attributes.unit_of_measurement && isFinite(+s.state);
+    });
+    const first = numeric[0];
+    const sameUnit = first
+      ? numeric.filter((id) => hass.states[id].attributes.unit_of_measurement === hass.states[first].attributes.unit_of_measurement).slice(0, 2)
+      : [];
+    return {
+      chart_type: 'line',
+      hours_to_show: 24,
+      entities: sameUnit.map((entity) => ({ entity })),
+    };
+  }
+
+  constructor() {
+    super();
+    this._raw = { history: {}, stats: {}, meta: {} };
+    this._hiddenRuntime = new Set();
+    this._fetchKey = null;
+    this._lastFetch = 0;
+    this._loading = false;
+    this._error = null;
+    this._animateNext = true;
+    const root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = `<style>${CARD_CSS}</style>
+      <ha-card>
+        <div class="header"><div class="title"></div><button class="reset" hidden title="Reset zoom">⟲ Reset zoom</button></div>
+        <div class="states"></div>
+        <div class="legend top" hidden></div>
+        <div class="chart"><canvas></canvas><div class="msg" hidden></div></div>
+        <div class="legend bottom" hidden></div>
+      </ha-card>`;
+    this.$ = {
+      card: root.querySelector('ha-card'),
+      header: root.querySelector('.header'),
+      title: root.querySelector('.title'),
+      reset: root.querySelector('.reset'),
+      states: root.querySelector('.states'),
+      legendTop: root.querySelector('.legend.top'),
+      legendBottom: root.querySelector('.legend.bottom'),
+      chartBox: root.querySelector('.chart'),
+      canvas: root.querySelector('canvas'),
+      msg: root.querySelector('.msg'),
+    };
+    this.chart = new NGChart(this.$.canvas);
+    this.chart.onZoom = (z) => {
+      this.$.reset.hidden = !z;
+      this.$.header.hidden = !this._config.show.header || (!this._config.title && !z);
+    };
+    this.chart.onClickSeries = (s) => { if (s && s.entity && this._config.click_opens_more_info !== false) this._moreInfo(s.entity); };
+    this.$.reset.addEventListener('click', () => this.chart.resetZoom());
+    this.$.states.addEventListener('click', (e) => {
+      const el = e.target.closest('[data-entity]');
+      if (el) this._moreInfo(el.dataset.entity);
+    });
+    const onLegend = (e) => {
+      const el = e.target.closest('[data-idx]');
+      if (!el) return;
+      const key = el.dataset.idx;
+      if (this._hiddenRuntime.has(key)) this._hiddenRuntime.delete(key); else this._hiddenRuntime.add(key);
+      this._render();
+    };
+    this.$.legendTop.addEventListener('click', onLegend);
+    this.$.legendBottom.addEventListener('click', onLegend);
+  }
+
+  setConfig(config) {
+    if (!config) throw new Error('Invalid configuration');
+    if (config.entities && !Array.isArray(config.entities)) throw new Error('"entities" must be a list');
+    const type = config.chart_type || 'line';
+    if (!CHART_TYPES.includes(type)) throw new Error(`Unknown chart_type "${type}". Use one of: ${CHART_TYPES.join(', ')}`);
+    this._rawConfig = config;
+    const c = deepMerge(DEFAULTS, config);
+    c.entities = normalizeEntities(config.entities || (config.entity ? [config.entity] : []));
+    c.thresholds = (config.thresholds || [])
+      .filter((t) => t && t.value !== undefined && t.value !== '' && isFinite(+t.value))
+      .map((t) => ({ ...t, value: +t.value, color: t.color || '#ef476f' }));
+    this._config = c;
+    this._hiddenRuntime.clear();
+    this._animateNext = true;
+    this.chart.zoom = null;
+    this.$.reset.hidden = true;
+    this.style.setProperty('--ng-height', `${+c.height || 200}px`);
+    this.$.card.classList.toggle('transparent', !!c.transparent);
+    if (this._hass) this._update(true);
+  }
+
+  set hass(hass) {
+    const first = !this._hass;
+    this._hass = hass;
+    if (!this._config) return;
+    if (first) { this._update(true); return; }
+    // Live updates: append new states to history series; re-render if anything we show changed.
+    let changed = false;
+    for (const ec of this._config.entities) {
+      const st = hass.states[ec.entity];
+      const prev = this._lastStates && this._lastStates[ec.entity];
+      if (st === prev) continue;
+      changed = true;
+      const raw = this._raw.history[histKey(ec)];
+      if (st && raw && this._usesHistory(ec)) {
+        const t = Date.parse(st.last_updated);
+        const last = raw[raw.length - 1];
+        if (!last || t > last[0]) raw.push([t, toNumber(ec.attribute ? st.attributes[ec.attribute] : st.state)]);
+      }
+    }
+    this._snapshotStates();
+    // theme / dark-mode switches arrive as a new themes object
+    const themeKey = hass.themes && (hass.themes.darkMode + '|' + (hass.themes.theme || ''));
+    if (themeKey !== this._themeKey) { this._themeKey = themeKey; changed = true; }
+    if (changed) this._scheduleRender();
+  }
+
+  get hass() { return this._hass; }
+
+  connectedCallback() {
+    if (!this._ro) {
+      this._ro = new ResizeObserver(() => this._resize());
+      this._ro.observe(this.$.chartBox);
+    }
+    clearInterval(this._timer);
+    this._timer = setInterval(() => this._tick(), 30e3);
+    if (this._hass && this._config) this._update(false);
+  }
+
+  disconnectedCallback() {
+    clearInterval(this._timer);
+    this._timer = null;
+    if (this._ro) { this._ro.disconnect(); this._ro = null; }
+  }
+
+  getCardSize() {
+    const c = this._config || DEFAULTS;
+    return Math.max(2, Math.ceil(((+c.height || 200) + 70) / 50));
+  }
+
+  getGridOptions() {
+    return { columns: 12, min_columns: 3, min_rows: 2 };
+  }
+
+  /* ----------------------------- internals ----------------------------- */
+
+  _moreInfo(entityId) {
+    if (!this._hass || !this._hass.states[entityId]) return;
+    this.dispatchEvent(new CustomEvent('hass-more-info', { detail: { entityId }, bubbles: true, composed: true }));
+  }
+
+  _snapshotStates() {
+    this._lastStates = {};
+    for (const ec of this._config.entities) this._lastStates[ec.entity] = this._hass.states[ec.entity];
+  }
+
+  _resize() {
+    const r = this.$.chartBox.getBoundingClientRect();
+    if (r.width < 10 || r.height < 10) return;
+    this.chart.setSize(r.width, r.height);
+  }
+
+  _kind() {
+    const t = this._config.chart_type;
+    if (t === 'gauge') return 'gauge';
+    if (t === 'pie' || t === 'donut') return 'pie';
+    if (t === 'heatmap') return 'heatmap';
+    if (t === 'sparkline') return 'sparkline';
+    return 'time';
+  }
+
+  _source(ec) { return (ec && ec.source) || this._config.source; }
+
+  _usesHistory(ec) {
+    const k = this._kind();
+    if (k === 'gauge') return false;
+    if (k === 'pie') return false;
+    return this._source(ec) !== 'statistics';
+  }
+
+  _usesStats(ec) {
+    const k = this._kind();
+    if (k === 'gauge') return false;
+    return this._source(ec) === 'statistics';
+  }
+
+  _range() {
+    const c = this._config;
+    const now = Date.now();
+    const sod = startOfDay(now);
+    let r;
+    switch (c.span) {
+      case 'today': r = [sod, addUnit(sod, 'day')]; break;
+      case 'yesterday': r = [addUnit(sod, 'day', -1), sod]; break;
+      case 'this_week': { const s = startOfWeek(now); r = [s, addUnit(s, 'week')]; break; }
+      case 'last_week': { const s = addUnit(startOfWeek(now), 'week', -1); r = [s, addUnit(s, 'week')]; break; }
+      case 'this_month': { const s = startOfMonth(now); r = [s, addUnit(s, 'month')]; break; }
+      case 'last_month': { const s = addUnit(startOfMonth(now), 'month', -1); r = [s, addUnit(s, 'month')]; break; }
+      case 'this_year': { const s = startOfYear(now); r = [s, addUnit(s, 'year')]; break; }
+      default: {
+        const hours = Math.max(0.05, +c.hours_to_show || 24);
+        r = [now - hours * HOUR, now];
+      }
+    }
+    if (this._kind() === 'heatmap') {
+      // whole days only
+      r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' ? addUnit(sod, 'day') : r[1])];
+    }
+    return r;
+  }
+
+  _bucketUnit(range) {
+    const c = this._config;
+    if (this._kind() === 'heatmap') return 'hour';
+    if (c.period && c.period !== 'auto') return c.period;
+    const hasBars = c.chart_type === 'bar' || c.entities.some((e) => e.type === 'bar');
+    return autoPeriod(range[1] - range[0], hasBars);
+  }
+
+  _statType(ec, seriesType) {
+    const t = ec.stat_type || this._config.stat_type;
+    if (t && t !== 'auto') return t;
+    const meta = this._raw.meta[ec.entity];
+    if (meta && meta.has_sum) return 'change';
+    return 'mean';
+  }
+
+  _aggregate(ec) {
+    const a = ec.aggregate || this._config.aggregate;
+    if (a && a !== 'auto') return a;
+    const st = this._hass && this._hass.states[ec.entity];
+    const sc = st && st.attributes.state_class;
+    if (sc === 'total_increasing' || sc === 'total') return 'delta';
+    return 'mean';
+  }
+
+  _tick() {
+    if (!this._hass || !this._config) return;
+    const c = this._config;
+    const anyStats = c.entities.some((e) => this._usesStats(e));
+    const interval = (+c.refresh_interval || (anyStats ? 300 : 3600)) * 1000;
+    if (Date.now() - this._lastFetch >= interval) this._update(false, true);
+    else this._scheduleRender();
+  }
+
+  async _update(configChanged, force) {
+    const c = this._config;
+    const hass = this._hass;
+    if (!c || !hass) return;
+    this._snapshotStates();
+    this.$.title.textContent = c.title || '';
+    const range = this._range();
+    const unit = this._bucketUnit(range);
+    const histEcs = c.entities.filter((e) => this._usesHistory(e));
+    const statEcs = c.entities.filter((e) => this._usesStats(e));
+    const key = JSON.stringify({
+      h: histEcs.map(histKey),
+      s: statEcs.map((e) => [e.entity, e.stat_type]),
+      st: c.stat_type,
+      span: c.span,
+      hrs: c.hours_to_show,
+      unit,
+      start: c.span === 'rolling' ? null : range[0],
+      k: this._kind(),
+    });
+    if (!force && key === this._fetchKey) { this._scheduleRender(); return; }
+    this._fetchKey = key;
+    this._lastFetch = Date.now();
+    if (!histEcs.length && !statEcs.length) { this._scheduleRender(); return; }
+
+    const seq = (this._seq = (this._seq || 0) + 1);
+    this._loading = true;
+    if (configChanged) this._scheduleRender();
+    try {
+      // a little extra history before the window so lines enter from the left edge
+      const fetchStart = range[0] - (this._kind() === 'heatmap' ? 0 : Math.min(HOUR, (range[1] - range[0]) * 0.02));
+      const fetchEnd = Math.min(Date.now(), range[1]);
+      const jobs = [];
+      const plain = [...new Set(histEcs.filter((e) => !e.attribute).map((e) => e.entity))];
+      const withAttr = [...new Set(histEcs.filter((e) => e.attribute).map((e) => e.entity))];
+      jobs.push(plain.length && fetchStart < fetchEnd ? fetchHistory(hass, plain, fetchStart, fetchEnd, false) : Promise.resolve({}));
+      jobs.push(withAttr.length && fetchStart < fetchEnd ? fetchHistory(hass, withAttr, fetchStart, fetchEnd, true) : Promise.resolve({}));
+      const statIds = [...new Set(statEcs.map((e) => e.entity))];
+      if (statIds.length) {
+        const meta = await fetchStatisticsMeta(hass, statIds);
+        Object.assign(this._raw.meta, meta);
+      }
+      const types = [...new Set(statEcs.map((e) => this._statType(e)))];
+      const sp = statPeriod(unit === 'year' ? 'month' : unit);
+      jobs.push(statIds.length ? fetchStatistics(hass, statIds, range[0], range[1], sp, types) : Promise.resolve({}));
+      const [hPlain, hAttr, stats] = await Promise.all(jobs);
+      if (seq !== this._seq) return;
+      const history = {};
+      for (const ec of histEcs) {
+        const src = ec.attribute ? hAttr : hPlain;
+        const rows = (src && src[ec.entity]) || [];
+        let lastAttrs = null;
+        history[histKey(ec)] = rows.map((e) => {
+          // minimal responses only carry attributes on the first row
+          if (ec.attribute && (e.a || e.attributes)) lastAttrs = e.a || e.attributes;
+          const [t, raw] = historyEntry(e.a || e.attributes || !ec.attribute ? e : { ...e, a: lastAttrs }, ec.attribute);
+          return [t, toNumber(raw)];
+        }).filter((p) => isFinite(p[0])).sort((a, b) => a[0] - b[0]);
+      }
+      this._raw.history = history;
+      this._raw.stats = stats || {};
+      this._raw.statUnit = sp;
+      this._error = null;
+    } catch (err) {
+      if (seq !== this._seq) return;
+      this._error = (err && (err.message || err.code)) || String(err);
+      // eslint-disable-next-line no-console
+      console.warn('nightgraph-card:', err);
+    }
+    this._loading = false;
+    this._scheduleRender();
+  }
+
+  _scheduleRender() {
+    if (this._renderPending) return;
+    this._renderPending = true;
+    requestAnimationFrame(() => {
+      this._renderPending = false;
+      this._render();
+    });
+  }
+
+  _theme() {
+    const cs = getComputedStyle(this);
+    const v = (name, fb) => cs.getPropertyValue(name).trim() || fb;
+    const bg = v('--ha-card-background', v('--card-background-color', '#1c1c1e'));
+    return {
+      text: v('--primary-text-color', '#e1e1e1'),
+      sub: v('--secondary-text-color', '#9b9b9b'),
+      grid: v('--ng-grid-color', rgba(v('--secondary-text-color', '#9b9b9b'), 0.18)),
+      bg: parseColor(bg)[3] < 0.5 ? v('--primary-background-color', '#111') : bg,
+      tooltipBg: v('--ng-tooltip-background', bg && parseColor(bg)[3] > 0.5 ? bg : v('--primary-background-color', '#111')),
+      font: cs.fontFamily || 'Roboto, Noto, sans-serif',
+    };
+  }
+
+  _entityInfo(ec, i) {
+    const hass = this._hass;
+    const st = hass.states[ec.entity];
+    const meta = this._raw.meta[ec.entity];
+    const reg = hass.entities && hass.entities[ec.entity];
+    const name = ec.name || (st && st.attributes.friendly_name) || (meta && meta.name) || ec.entity;
+    const unit = ec.unit !== undefined ? ec.unit
+      : ec.attribute ? ''
+        : (st && st.attributes.unit_of_measurement) || (meta && (meta.statistics_unit_of_measurement || meta.unit_of_measurement)) || '';
+    let decimals = ec.decimals !== undefined && ec.decimals !== '' ? +ec.decimals
+      : this._config.decimals !== undefined && this._config.decimals !== '' ? +this._config.decimals : null;
+    if (decimals == null && reg && reg.display_precision != null) decimals = reg.display_precision;
+    const color = resolveColor(this, ec.color, PALETTE[i % PALETTE.length]);
+    let current = null;
+    let rawState = null;
+    if (st) {
+      rawState = ec.attribute ? st.attributes[ec.attribute] : st.state;
+      current = this._transform(ec, toNumber(rawState));
+    }
+    return { name, unit, decimals, color, current, rawState, st };
+  }
+
+  _transform(ec, v) {
+    if (v == null) return null;
+    if (ec.multiply !== undefined && ec.multiply !== '') v *= +ec.multiply;
+    if (ec.offset !== undefined && ec.offset !== '') v += +ec.offset;
+    if (ec.invert) v = -v;
+    return v;
+  }
+
+  _buildModel() {
+    const c = this._config;
+    const kind = this._kind();
+    const range = this._range();
+    const now = Date.now();
+    const unit = this._bucketUnit(range);
+    const model = {
+      kind,
+      theme: this._theme(),
+      locale: (this._hass.locale && this._hass.locale.language) || this._hass.language || navigator.language,
+      opt: c,
+      start: range[0],
+      end: c.span === 'rolling' ? now : range[1],
+      series: [],
+      donut: c.chart_type === 'donut',
+      bucketMs: UNIT_MS[unit] || HOUR,
+      bucketUnit: unit === '5minute' || unit === '15minute' || unit === 'hour' ? 'time' : unit === 'week' ? 'day' : unit,
+    };
+    const defaultType = c.chart_type === 'bar' ? 'bar' : c.chart_type === 'area' ? 'area' : 'line';
+
+    c.entities.forEach((ec, i) => {
+      const info = this._entityInfo(ec, i);
+      const s = {
+        id: String(i),
+        entity: ec.entity,
+        name: info.name,
+        unit: info.unit,
+        decimals: info.decimals,
+        color: info.color,
+        current: info.current,
+        rawState: info.rawState,
+        hidden: !!ec.hidden || this._hiddenRuntime.has(String(i)),
+        type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
+        axis: ec.axis || 'left',
+        curve: ec.curve || c.curve,
+        lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
+        fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
+        showPoints: ec.show_points,
+        dash: ec.dash,
+        min: ec.min !== undefined ? +ec.min : undefined,
+        max: ec.max !== undefined ? +ec.max : undefined,
+        points: [],
+      };
+      if (s.type !== 'area' && s.fillOpacity === undefined) s.fillOpacity = 0;
+
+      if (kind === 'gauge') {
+        s.value = info.current;
+      } else if (kind === 'pie') {
+        if (this._usesStats(ec)) {
+          const pts = statPoints(this._raw.stats[ec.entity], this._statType(ec));
+          const st = this._statType(ec);
+          const vals = pts.map((p) => p[1]).filter((v) => v != null);
+          let v = null;
+          if (vals.length) {
+            if (st === 'change' || st === 'sum') v = st === 'sum' ? vals[vals.length - 1] : vals.reduce((a, b) => a + b, 0);
+            else if (st === 'max') v = Math.max(...vals);
+            else if (st === 'min') v = Math.min(...vals);
+            else if (st === 'state') v = vals[vals.length - 1];
+            else v = vals.reduce((a, b) => a + b, 0) / vals.length;
+          }
+          s.value = this._transform(ec, v);
+        } else {
+          s.value = info.current;
+        }
+      } else {
+        s.points = this._timePoints(ec, s.type, range, unit, now);
+      }
+      model.series.push(s);
+    });
+
+    if (kind === 'heatmap') model.heatmap = this._heatmap(model, range);
+    return model;
+  }
+
+  _timePoints(ec, type, range, unit, now) {
+    let pts;
+    if (this._usesStats(ec)) {
+      const st = this._statType(ec);
+      pts = statPoints(this._raw.stats[ec.entity], st);
+      if (unit === 'year') {
+        const agg = st === 'change' ? 'sum' : st === 'max' ? 'max' : st === 'min' ? 'min' : st === 'state' || st === 'sum' ? 'last' : 'mean';
+        pts = makeBuckets(range[0], range[1], 'year').map(([bs, be]) => {
+          const vals = pts.filter((p) => p[0] >= bs && p[0] < be && p[1] != null).map((p) => p[1]);
+          let v = null;
+          if (vals.length) {
+            if (agg === 'sum') v = vals.reduce((a, b) => a + b, 0);
+            else if (agg === 'max') v = Math.max(...vals);
+            else if (agg === 'min') v = Math.min(...vals);
+            else if (agg === 'last') v = vals[vals.length - 1];
+            else v = vals.reduce((a, b) => a + b, 0) / vals.length;
+          }
+          return [bs, v, be];
+        });
+      }
+      if (type !== 'bar') pts = pts.map((p) => [p[0], p[1]]);
+    } else {
+      const raw = this._raw.history[histKey(ec)] || [];
+      if (type === 'bar') {
+        pts = aggregateBuckets(raw, makeBuckets(range[0], range[1], unit), this._aggregate(ec), now);
+      } else {
+        pts = raw.slice();
+        // extend the last known value to "now" so lines reach the right edge
+        if (pts.length && now <= range[1] + 60e3 && pts[pts.length - 1][1] != null && pts[pts.length - 1][0] < now) {
+          pts.push([now, pts[pts.length - 1][1]]);
+        }
+      }
+    }
+    if (ec.multiply !== undefined || ec.offset !== undefined || ec.invert) {
+      pts = pts.map((p) => {
+        const q = p.slice();
+        q[1] = this._transform(ec, p[1]);
+        return q;
+      });
+    }
+    return pts;
+  }
+
+  _heatmap(model, range) {
+    const c = this._config;
+    const hc = c.heatmap || {};
+    const s = model.series.find((x) => !x.hidden) || model.series[0];
+    if (!s) return null;
+    const ec = c.entities[+s.id];
+    const days = [];
+    for (let t = range[0]; t < range[1]; t = addUnit(t, 'day')) days.push(t);
+    const dayIndex = new Map(days.map((d, i) => [d, i]));
+    const cells = days.map(() => new Array(24).fill(null));
+    let pts;
+    if (this._usesStats(ec)) {
+      pts = statPoints(this._raw.stats[ec.entity], this._statType(ec));
+    } else {
+      pts = aggregateBuckets(this._raw.history[histKey(ec)] || [], makeBuckets(range[0], Math.min(range[1], Date.now() + HOUR), 'hour'), this._aggregate(ec), Date.now());
+    }
+    let mn = Infinity;
+    let mx = -Infinity;
+    for (const p of pts) {
+      if (p[1] == null) continue;
+      const v = this._transform(ec, p[1]);
+      const di = dayIndex.get(startOfDay(p[0]));
+      if (di === undefined) continue;
+      cells[di][new Date(p[0]).getHours()] = v;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+    if (!isFinite(mn)) { mn = 0; mx = 1; }
+    if (isNum(+hc.min) && hc.min !== undefined && hc.min !== '') mn = +hc.min;
+    if (isNum(+hc.max) && hc.max !== undefined && hc.max !== '') mx = +hc.max;
+    let colors;
+    if (Array.isArray(hc.colors) && hc.colors.length >= 2) colors = hc.colors.map((x) => resolveColor(this, x, '#888'));
+    else if (hc.color_min || hc.color_max) {
+      colors = [resolveColor(this, hc.color_min, mixColor(model.theme.bg, s.color, 0.12)), resolveColor(this, hc.color_max, s.color)];
+      if (hc.color_mid) colors.splice(1, 0, resolveColor(this, hc.color_mid, s.color));
+    } else if (HEATMAP_SCHEMES[hc.scheme]) colors = HEATMAP_SCHEMES[hc.scheme];
+    else colors = [mixColor(model.theme.bg, s.color, 0.1), s.color];
+    const L = model.locale;
+    return {
+      days,
+      rows: 24,
+      cells,
+      min: mn,
+      max: mx,
+      colors,
+      unit: s.unit,
+      decimals: s.decimals,
+      name: s.name,
+      rowLabel: (r) => String(r).padStart(2, '0'),
+      colLabel: (d, cw) => (cw > 34
+        ? dateFormat(L, { weekday: 'short', day: 'numeric' }).format(new Date(d))
+        : dateFormat(L, { day: 'numeric' }).format(new Date(d))),
+      cellTitle: (d, r) => `${dateFormat(L, { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(d))}, ${String(r).padStart(2, '0')}:00–${String((r + 1) % 24).padStart(2, '0')}:00`,
+    };
+  }
+
+  _render() {
+    const c = this._config;
+    if (!c || !this._hass) return;
+    const kind = this._kind();
+    const show = c.show;
+
+    // header
+    this.$.title.textContent = c.title || '';
+    this.$.header.hidden = !show.header || (!c.title && this.$.reset.hidden);
+
+    let model;
+    try {
+      model = this._buildModel();
+    } catch (err) {
+      this._showMsg('Error: ' + (err && err.message));
+      // eslint-disable-next-line no-console
+      console.error(err);
+      return;
+    }
+
+    // states row (current values)
+    const statesOn = show.states && show.header && (kind === 'time');
+    this.$.states.hidden = !statesOn;
+    if (statesOn) {
+      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && !s.hidden).map((s) => `
+        <div class="state" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
+          <div class="v">${esc(fmtNum(s.current != null ? s.current : lastValue(s.points), s.decimals, model.locale))}<span class="u">${esc(s.unit || '')}</span></div>
+          <div class="n"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>
+        </div>`).join('');
+    }
+
+    // legend
+    const legendOn = show.legend && kind !== 'gauge' && kind !== 'sparkline';
+    const top = show.legend_position === 'top';
+    const legendEl = top ? this.$.legendTop : this.$.legendBottom;
+    (top ? this.$.legendBottom : this.$.legendTop).hidden = true;
+    legendEl.hidden = !legendOn;
+    if (legendOn) legendEl.innerHTML = this._legendHtml(model);
+
+    // messages
+    if (!c.entities.length) this._showMsg('Add an entity to get started');
+    else if (this._error) this._showMsg('Could not load data: ' + this._error);
+    else if (this._loading && this._noData(model)) this._showMsg('Loading…');
+    else if (this._noData(model)) this._showMsg('No data in this period');
+    else this._showMsg(null);
+
+    this._resize();
+    const animate = this._animateNext && !this._loading && !this._noData(model);
+    if (animate) this._animateNext = false;
+    this.chart.setModel(model, animate);
+  }
+
+  _noData(model) {
+    if (model.kind === 'gauge' || model.kind === 'pie') return !model.series.some((s) => s.value != null);
+    if (model.kind === 'heatmap') return !model.heatmap || model.heatmap.cells.every((r) => r.every((v) => v == null));
+    return !model.series.some((s) => s.points.some((p) => p[1] != null));
+  }
+
+  _showMsg(text) {
+    this.$.msg.hidden = !text;
+    this.$.msg.textContent = text || '';
+  }
+
+  _legendHtml(model) {
+    const L = model.locale;
+    if (model.kind === 'heatmap') {
+      const hm = model.heatmap;
+      if (!hm) return '';
+      const grad = `linear-gradient(90deg, ${hm.colors.join(', ')})`;
+      return `<div class="li"><span>${esc(fmtNum(hm.min, hm.decimals, L))}</span><span class="grad" style="background:${grad}"></span><span>${esc(fmtNum(hm.max, hm.decimals, L))} ${esc(hm.unit || '')}</span></div>`;
+    }
+    const total = model.kind === 'pie' ? model.series.filter((s) => !s.hidden && s.value > 0).reduce((a, s) => a + s.value, 0) : 0;
+    return model.series.map((s) => {
+      const off = this._hiddenRuntime.has(s.id);
+      let extra = '';
+      if (model.kind === 'pie') {
+        extra = s.value != null ? ` <b>${esc(fmtNum(s.value, s.decimals, L))}${s.unit ? ' ' + esc(s.unit) : ''}</b>${total && !off ? ` · ${esc(fmtNum((s.value / total) * 100, 1, L))}%` : ''}` : '';
+      } else if (this._config.show.legend_values) {
+        const vals = s.points.filter((p) => p[0] >= model.start && p[0] <= model.end && p[1] != null).map((p) => p[1]);
+        if (vals.length) {
+          const avg = vals.reduce((a, b) => a + b, 0) / vals.length;
+          extra = ` <span>min <b>${esc(fmtNum(Math.min(...vals), s.decimals, L))}</b> · ø <b>${esc(fmtNum(avg, s.decimals, L))}</b> · max <b>${esc(fmtNum(Math.max(...vals), s.decimals, L))}</b></span>`;
+        }
+      }
+      const cls = model.kind === 'pie' ? 'box' : s.type === 'bar' ? 'bar' : '';
+      return `<div class="li${off ? ' off' : ''}" data-idx="${s.id}"><span class="sw ${cls}" style="background:${esc(s.color)}"></span><span class="ln">${esc(s.name)}</span>${extra}</div>`;
+    }).join('');
+  }
+}
+
+function histKey(ec) { return ec.entity + (ec.attribute ? '|' + ec.attribute : ''); }
+
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"']/g, (ch) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]));
+}
+
+// ---- editor.js ----
+/* ---------------------------------------------------------------------------
+ * editor.js — <nightgraph-card-editor>, the graphical configuration UI.
+ * Plain DOM, no framework. Schema driven.
+ * ------------------------------------------------------------------------- */
+
+const ICONS = {
+  line: '<path d="M3 17l5-6 4 3 5-7 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  area: '<path d="M3 18l5-6 4 3 5-7 4 4v6z" fill="currentColor" opacity=".35"/><path d="M3 18l5-6 4 3 5-7 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+  bar: '<rect x="4" y="11" width="3.5" height="9" rx="1" fill="currentColor"/><rect x="10.2" y="5" width="3.5" height="15" rx="1" fill="currentColor"/><rect x="16.5" y="9" width="3.5" height="11" rx="1" fill="currentColor"/>',
+  sparkline: '<text x="3" y="9" font-size="7" font-weight="700" fill="currentColor">21°</text><path d="M3 19l4-3 3 1 4-4 3 2 4-3v8H3z" fill="currentColor" opacity=".35"/><path d="M3 19l4-3 3 1 4-4 3 2 4-3" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+  gauge: '<path d="M5 17a7.5 7.5 0 1 1 14 0" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" opacity=".35"/><path d="M5 17a7.5 7.5 0 0 1 9.5-9.3" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><path d="M12 14l3.5-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  pie: '<path d="M12 3a9 9 0 1 0 9 9h-9z" fill="currentColor" opacity=".45"/><path d="M14 1.5a9 9 0 0 1 8.5 8.5H14z" fill="currentColor"/>',
+  donut: '<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="4" opacity=".35"/><path d="M12 4.5a7.5 7.5 0 0 1 7.5 7.5" fill="none" stroke="currentColor" stroke-width="4"/>',
+  heatmap: '<g fill="currentColor"><rect x="3" y="3" width="5" height="5" rx="1" opacity=".3"/><rect x="9.5" y="3" width="5" height="5" rx="1" opacity=".7"/><rect x="16" y="3" width="5" height="5" rx="1"/><rect x="3" y="9.5" width="5" height="5" rx="1" opacity=".8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" opacity=".45"/><rect x="16" y="9.5" width="5" height="5" rx="1" opacity=".2"/><rect x="3" y="16" width="5" height="5" rx="1" opacity=".55"/><rect x="9.5" y="16" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1" opacity=".6"/></g>',
+};
+const TYPE_LABELS = { line: 'Line', area: 'Area', bar: 'Bar', sparkline: 'Sparkline', gauge: 'Gauge', pie: 'Pie', donut: 'Donut', heatmap: 'Heatmap' };
+
+const OPT = {
+  span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year']],
+  source: [['history', 'History (recorder states)'], ['statistics', 'Long-term statistics']],
+  period: [['auto', 'Auto'], ['5minute', '5 minutes'], ['15minute', '15 minutes'], ['hour', 'Hour'], ['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']],
+  stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
+  aggregate: [['auto', 'Auto'], ['mean', 'Mean (time weighted)'], ['min', 'Min'], ['max', 'Max'], ['median', 'Median'], ['first', 'First'], ['last', 'Last'], ['sum', 'Sum of samples'], ['delta', 'Delta (increase, for counters)'], ['count', 'Count of changes']],
+  curve: [['smooth', 'Smooth'], ['linear', 'Linear'], ['step', 'Step']],
+  legend_position: [['bottom', 'Bottom'], ['top', 'Top']],
+  series_type: [['', 'Same as chart'], ['line', 'Line'], ['area', 'Area'], ['bar', 'Bar']],
+  axis: [['left', 'Left'], ['right', 'Right']],
+  scheme: [['mono', 'Entity color'], ['thermal', 'Thermal'], ['viridis', 'Viridis'], ['night', 'Night'], ['ocean', 'Ocean'], ['fire', 'Fire']],
+};
+
+const EDITOR_CSS = `
+:host { display: block; --ng-accent: var(--primary-color, #03a9f4); }
+* { box-sizing: border-box; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--divider-color, #444); margin-bottom: 14px; overflow-x: auto; }
+.tab { background: none; border: none; color: var(--secondary-text-color); font: inherit; font-size: 14px; font-weight: 500; padding: 10px 12px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+.tab.on { color: var(--ng-accent); border-bottom-color: var(--ng-accent); }
+.types { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+.tile { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 4px 8px; border-radius: 12px; cursor: pointer; border: 1px solid var(--divider-color, #444); background: none; color: var(--secondary-text-color); font: inherit; font-size: 12px; }
+.tile svg { width: 28px; height: 28px; }
+.tile.on { border-color: var(--ng-accent); color: var(--ng-accent); background: color-mix(in srgb, var(--ng-accent) 10%, transparent); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px 14px; }
+.full { grid-column: 1 / -1; }
+.f { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.f > span { font-size: 12px; color: var(--secondary-text-color); }
+.f small { font-size: 11px; color: var(--secondary-text-color); opacity: .8; }
+input, select { width: 100%; font: inherit; font-size: 14px; color: var(--primary-text-color); background: var(--secondary-background-color, rgba(127,127,127,.12)); border: 1px solid var(--divider-color, #444); border-radius: 8px; padding: 8px 10px; min-height: 38px; }
+input:focus, select:focus { outline: none; border-color: var(--ng-accent); }
+.sw { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; color: var(--primary-text-color); min-height: 38px; }
+.sw input { display: none; }
+.sw i { width: 34px; height: 20px; border-radius: 10px; background: var(--divider-color, #555); position: relative; flex: none; transition: background .15s; }
+.sw i::after { content: ''; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
+.sw input:checked + i { background: var(--ng-accent); }
+.sw input:checked + i::after { left: 17px; }
+.color { display: flex; gap: 6px; align-items: center; }
+.color input[type=color] { width: 46px; padding: 2px; flex: none; cursor: pointer; }
+.color .auto { font-size: 12px; color: var(--secondary-text-color); flex: 1; }
+.btn { font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer; border: 1px solid var(--divider-color, #444); background: none; color: var(--primary-text-color); }
+.btn.primary { background: var(--ng-accent); border-color: var(--ng-accent); color: var(--text-primary-color, #fff); }
+.btn.icon { padding: 5px 9px; }
+.h { font-size: 13px; font-weight: 600; color: var(--primary-text-color); margin: 18px 0 8px; text-transform: uppercase; letter-spacing: .04em; opacity: .8; }
+.h:first-child { margin-top: 0; }
+.ent { border: 1px solid var(--divider-color, #444); border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+.ent-h { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; }
+.ent-h .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
+.ent-h .nm { flex: 1; min-width: 0; }
+.ent-h .nm b { display: block; font-weight: 500; font-size: 14px; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ent-h .nm small { color: var(--secondary-text-color); font-size: 12px; }
+.ent-b { padding: 4px 12px 14px; border-top: 1px solid var(--divider-color, #444); }
+.add { display: flex; gap: 8px; margin-top: 6px; }
+.add input { flex: 1; }
+.th { display: grid; grid-template-columns: 1fr 70px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.th input[type=color] { padding: 2px; cursor: pointer; }
+.hint { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; line-height: 1.4; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--divider-color, #444); background: none; color: var(--secondary-text-color); cursor: pointer; }
+.chip.on { border-color: var(--ng-accent); color: var(--ng-accent); }
+`;
+
+class NightGraphCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this._tab = 'chart';
+    this._open = new Set([0]);
+    this.attachShadow({ mode: 'open' });
+    this.shadowRoot.addEventListener('change', (e) => this._onInput(e, false));
+    this.shadowRoot.addEventListener('input', (e) => this._onInput(e, true));
+    this.shadowRoot.addEventListener('click', (e) => this._onClick(e));
+  }
+
+  setConfig(config) {
+    const incoming = JSON.stringify(config);
+    if (incoming === this._lastSent && this._rendered) return;
+    this._config = clone(config) || {};
+    if (Array.isArray(this._config.entities)) this._config.entities = normalizeEntities(this._config.entities);
+    this._render();
+  }
+
+  set hass(hass) {
+    const n = hass ? Object.keys(hass.states).length : 0;
+    const first = !this._hass;
+    this._hass = hass;
+    if (first || n !== this._nStates) {
+      this._nStates = n;
+      if (this._config) this._render();
+    }
+  }
+
+  /* ------------------------------ helpers ------------------------------ */
+
+  get _c() { return this._config; }
+  _type() { return this._c.chart_type || 'line'; }
+  _isTime() { return ['line', 'area', 'bar', 'sparkline'].includes(this._type()); }
+  _stats() { return (this._c.source || 'history') === 'statistics'; }
+  _hasBars() { return this._type() === 'bar' || (this._isTime() && (this._c.entities || []).some((e) => e.type === 'bar')); }
+  _val(p) {
+    const v = getPath(this._c, p);
+    if (v !== undefined) return v;
+    return /^entities\./.test(p) ? undefined : getPath(DEFAULTS, p);
+  }
+
+  _emit() {
+    const cfg = this._c;
+    if (Array.isArray(cfg.entities)) cfg.entities = cfg.entities.filter(Boolean);
+    if (Array.isArray(cfg.thresholds)) {
+      cfg.thresholds = cfg.thresholds.filter(Boolean);
+      if (!cfg.thresholds.length) delete cfg.thresholds;
+    }
+    this._lastSent = JSON.stringify(cfg);
+    this.dispatchEvent(new CustomEvent('config-changed', { detail: { config: clone(cfg) }, bubbles: true, composed: true }));
+  }
+
+  /* ------------------------------ events ------------------------------- */
+
+  _onInput(e, live) {
+    const el = e.target;
+    const p = el.dataset && el.dataset.p;
+    if (!p) return;
+    const t = el.dataset.t;
+    if (live && !(t === 'color' || t === 'bool' || t === 'range')) return;
+    if (!live && (t === 'color' || t === 'range')) return;
+    let v;
+    if (t === 'bool') v = el.checked;
+    else if (t === 'number' || t === 'range') v = el.value === '' ? undefined : +el.value;
+    else v = el.value === '' ? undefined : el.value;
+    if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
+    if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
+      // still default: keep config tidy
+    } else {
+      setPath(this._c, p, v);
+    }
+    if (/^entities\.\d+\.(entity|color|name)$/.test(p)) this._updateEntityHeader(+p.split('.')[1]);
+    if (t === 'color') {
+      const auto = el.parentElement.querySelector('.auto');
+      if (auto) auto.textContent = '';
+    }
+    this._emit();
+    if (el.dataset.rr) this._render();
+  }
+
+  _onClick(e) {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act;
+    const i = el.dataset.i !== undefined ? +el.dataset.i : null;
+    const c = this._c;
+    const ents = (c.entities = c.entities || []);
+    switch (act) {
+      case 'tab': this._tab = el.dataset.v; this._render(); return;
+      case 'type':
+        c.chart_type = el.dataset.v;
+        this._emit();
+        this._render();
+        return;
+      case 'hours':
+        c.span = 'rolling';
+        c.hours_to_show = +el.dataset.v;
+        this._emit();
+        this._render();
+        return;
+      case 'toggle':
+        if (this._open.has(i)) this._open.delete(i); else this._open.add(i);
+        this._render();
+        return;
+      case 'up':
+      case 'down': {
+        e.stopPropagation();
+        const j = act === 'up' ? i - 1 : i + 1;
+        if (j < 0 || j >= ents.length) return;
+        [ents[i], ents[j]] = [ents[j], ents[i]];
+        this._open = new Set([j]);
+        this._emit();
+        this._render();
+        return;
+      }
+      case 'del':
+        e.stopPropagation();
+        ents.splice(i, 1);
+        this._open = new Set();
+        this._emit();
+        this._render();
+        return;
+      case 'add': {
+        const inp = this.shadowRoot.querySelector('#add-entity');
+        const id = inp && inp.value.trim();
+        if (!id) { if (inp) inp.focus(); return; }
+        ents.push({ entity: id });
+        this._open = new Set([ents.length - 1]);
+        this._emit();
+        this._render();
+        return;
+      }
+      case 'clear-color':
+        setPath(c, el.dataset.p, undefined);
+        this._emit();
+        this._render();
+        return;
+      case 'add-th': {
+        const th = (c.thresholds = c.thresholds || []);
+        const last = th[th.length - 1];
+        th.push({ value: last ? +last.value + 10 : 0, color: PALETTE[(th.length + 3) % PALETTE.length] });
+        this._emit();
+        this._render();
+        return;
+      }
+      case 'del-th':
+        c.thresholds.splice(i, 1);
+        this._emit();
+        this._render();
+        return;
+      default:
+    }
+  }
+
+  _updateEntityHeader(i) {
+    const row = this.shadowRoot.querySelector(`.ent[data-i="${i}"]`);
+    if (!row) return;
+    const ec = this._c.entities[i];
+    const st = this._hass && this._hass.states[ec.entity];
+    row.querySelector('.nm b').textContent = ec.name || (st && st.attributes.friendly_name) || ec.entity || 'New entity';
+    row.querySelector('.nm small').textContent = ec.entity || '';
+    row.querySelector('.dot').style.background = resolveColor(this, ec.color, PALETTE[i % PALETTE.length]);
+  }
+
+  /* ------------------------------ fields ------------------------------- */
+
+  _field(f) {
+    const v = this._val(f.p);
+    const rr = f.rr ? ' data-rr="1"' : '';
+    const cls = f.full ? 'f full' : 'f';
+    const help = f.h ? `<small>${esc(f.h)}</small>` : '';
+    switch (f.t) {
+      case 'bool':
+        return `<label class="sw${f.full ? ' full' : ''}"><input type="checkbox" data-p="${f.p}" data-t="bool"${rr}${v ? ' checked' : ''}><i></i>${esc(f.l)}</label>`;
+      case 'select':
+        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}>${
+          f.o.map(([ov, ol]) => `<option value="${esc(ov)}"${String(v == null ? '' : v) === String(ov) ? ' selected' : ''}>${esc(ol)}</option>`).join('')
+        }</select>${help}</label>`;
+      case 'number':
+        return `<label class="${cls}"><span>${esc(f.l)}</span><input type="number" data-p="${f.p}" data-t="number"${rr} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || 'auto')}"${f.step ? ` step="${f.step}"` : ' step="any"'}${f.min != null ? ` min="${f.min}"` : ''}${f.max != null ? ` max="${f.max}"` : ''}>${help}</label>`;
+      case 'color': {
+        const auto = v == null || v === '';
+        const shown = toHex(resolveColor(this, v, f.def || PALETTE[0]));
+        return `<label class="${cls}"><span>${esc(f.l)}</span><div class="color"><input type="color" data-p="${f.p}" data-t="color" value="${shown}"><span class="auto">${auto ? 'auto' : esc(v)}</span>${auto ? '' : `<button class="btn icon" data-act="clear-color" data-p="${f.p}" title="Reset to automatic">✕</button>`}</div>${help}</label>`;
+      }
+      case 'entity':
+        return `<label class="${cls}"><span>${esc(f.l)}</span><input type="text" list="ng-entities" data-p="${f.p}" data-t="text"${rr} value="${esc(v || '')}" placeholder="sensor.living_room_temperature" spellcheck="false" autocomplete="off">${help}</label>`;
+      case 'attr': {
+        const st = this._hass && f.entity && this._hass.states[f.entity];
+        const attrs = st ? Object.keys(st.attributes).filter((k) => toNumber(st.attributes[k]) != null) : [];
+        if (v && !attrs.includes(v)) attrs.unshift(v);
+        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"><option value="">State (default)</option>${
+          attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(a)}</option>`).join('')
+        }</select>${help}</label>`;
+      }
+      default:
+        return `<label class="${cls}"><span>${esc(f.l)}</span><input type="text" data-p="${f.p}" data-t="text"${rr} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || '')}">${help}</label>`;
+    }
+  }
+
+  _fields(list) {
+    return `<div class="grid">${list.filter((f) => !f.if || f.if()).map((f) => this._field(f)).join('')}</div>`;
+  }
+
+  /* ------------------------------- tabs -------------------------------- */
+
+  _tabChart() {
+    const type = this._type();
+    const time = this._isTime();
+    const kindTimeish = time || type === 'heatmap';
+    const usesRange = type !== 'gauge' && !(['pie', 'donut'].includes(type) && !this._stats());
+    const hours = +this._val('hours_to_show');
+    const span = this._val('span');
+    const presets = [[1, '1h'], [6, '6h'], [12, '12h'], [24, '24h'], [48, '2d'], [168, '7d'], [720, '30d'], [2160, '90d'], [8760, '1y']];
+    let html = `<div class="types">${Object.keys(TYPE_LABELS).map((t) => `
+      <button class="tile${t === type ? ' on' : ''}" data-act="type" data-v="${t}"><svg viewBox="0 0 24 24">${ICONS[t]}</svg>${TYPE_LABELS[t]}</button>`).join('')}</div>`;
+    html += this._fields([
+      { p: 'title', l: 'Title', t: 'text', ph: 'Optional', full: true },
+    ]);
+    if (usesRange) {
+      html += '<div class="h">Time range</div>';
+      html += this._fields([
+        { p: 'span', l: 'Period', t: 'select', o: OPT.span, rr: true },
+        { p: 'hours_to_show', l: 'Hours to show', t: 'number', min: 0.1, if: () => span === 'rolling', rr: true },
+      ]);
+      if (span === 'rolling') {
+        html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
+      }
+    }
+    if (type !== 'gauge') {
+      html += '<div class="h">Data</div>';
+      html += this._fields([
+        { p: 'source', l: 'Data source', t: 'select', o: OPT.source, rr: true, h: this._stats() ? 'Hourly/daily aggregates kept forever — great for long periods and energy.' : (['pie', 'donut'].includes(type) ? 'Pie/donut with history shows the current states.' : 'Every recorded state change (recorder keeps ~10 days by default).') },
+        { p: 'period', l: this._stats() ? 'Statistics period' : 'Group bars by', t: 'select', o: OPT.period, if: () => type !== 'heatmap' && (this._stats() || this._hasBars()) },
+        { p: 'stat_type', l: 'Statistic', t: 'select', o: OPT.stat_type, if: () => this._stats(), h: 'Auto: "change" for meters (energy, water…), "mean" otherwise.' },
+        { p: 'aggregate', l: 'Aggregate function', t: 'select', o: OPT.aggregate, if: () => !this._stats() && (this._hasBars() || type === 'heatmap'), h: 'Auto: delta for counters, time-weighted mean otherwise.' },
+        { p: 'stacked', l: 'Stack bars', t: 'bool', if: () => this._hasBars() },
+      ]);
+    }
+    html += '<div class="h">Size</div>';
+    html += this._fields([
+      { p: 'height', l: 'Chart height (px)', t: 'number', min: 40, step: 10 },
+      { p: 'refresh_interval', l: 'Refetch interval (s)', t: 'number', min: 0, ph: 'auto', if: () => type !== 'gauge', h: 'Live states are added instantly; this reloads the full data.' },
+    ]);
+    if (!kindTimeish && type !== 'gauge' && !['pie', 'donut'].includes(type)) html += '';
+    return html;
+  }
+
+  _tabEntities() {
+    const ents = this._c.entities || [];
+    const type = this._type();
+    const time = this._isTime();
+    let html = '';
+    if (!ents.length) html += '<p class="hint">No entities yet. Add one below.</p>';
+    ents.forEach((ec, i) => {
+      const st = this._hass && this._hass.states[ec.entity];
+      const name = ec.name || (st && st.attributes.friendly_name) || ec.entity || 'New entity';
+      const color = resolveColor(this, ec.color, PALETTE[i % PALETTE.length]);
+      const open = this._open.has(i);
+      const P = (k) => `entities.${i}.${k}`;
+      const sType = ec.type || (type === 'bar' ? 'bar' : type === 'area' ? 'area' : 'line');
+      html += `<div class="ent" data-i="${i}">
+        <div class="ent-h" data-act="toggle" data-i="${i}">
+          <span class="dot" style="background:${esc(color)}"></span>
+          <div class="nm"><b>${esc(name)}</b><small>${esc(ec.entity || '')}${st ? ' · ' + esc(st.state) + ' ' + esc(st.attributes.unit_of_measurement || '') : ec.entity ? ' · not found' : ''}</small></div>
+          <button class="btn icon" data-act="up" data-i="${i}" title="Move up"${i === 0 ? ' disabled' : ''}>▲</button>
+          <button class="btn icon" data-act="down" data-i="${i}" title="Move down"${i === ents.length - 1 ? ' disabled' : ''}>▼</button>
+          <button class="btn icon" data-act="del" data-i="${i}" title="Remove">🗑</button>
+        </div>`;
+      if (open) {
+        html += '<div class="ent-b">';
+        html += this._fields([
+          { p: P('entity'), l: 'Entity / statistic id', t: 'entity', full: true, rr: true },
+          { p: P('name'), l: 'Name', t: 'text', ph: (st && st.attributes.friendly_name) || '' },
+          { p: P('color'), l: 'Color', t: 'color', def: PALETTE[i % PALETTE.length] },
+          { p: P('type'), l: 'Draw as', t: 'select', o: OPT.series_type, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
+          { p: P('axis'), l: 'Y axis', t: 'select', o: OPT.axis, if: () => ['line', 'area', 'bar'].includes(type) },
+          { p: P('attribute'), l: 'Attribute', t: 'attr', entity: ec.entity, if: () => !this._stats() },
+          { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' },
+          { p: P('aggregate'), l: 'Aggregate', t: 'select', o: [['', 'Same as chart']].concat(OPT.aggregate.slice(1)), if: () => !this._stats() && (sType === 'bar' || type === 'heatmap') },
+          { p: P('unit'), l: 'Unit', t: 'text', ph: (st && st.attributes.unit_of_measurement) || '' },
+          { p: P('decimals'), l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+          { p: P('multiply'), l: 'Multiply by', t: 'number', ph: '1' },
+          { p: P('offset'), l: 'Add offset', t: 'number', ph: '0' },
+          { p: P('curve'), l: 'Line curve', t: 'select', o: [['', 'Same as chart']].concat(OPT.curve), if: () => time && sType !== 'bar' },
+          { p: P('line_width'), l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5, ph: String(this._val('line_width')), if: () => time && sType !== 'bar' },
+          { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
+          { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
+          { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
+          { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
+          { p: P('show_points'), l: 'Show points', t: 'bool', if: () => time && sType !== 'bar' },
+          { p: P('invert'), l: 'Invert sign', t: 'bool' },
+          { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
+          { p: P('hidden'), l: 'Hidden', t: 'bool' },
+        ]);
+        html += '</div>';
+      }
+      html += '</div>';
+    });
+    html += `<div class="add"><input id="add-entity" list="ng-entities" placeholder="Add entity…" spellcheck="false" autocomplete="off"><button class="btn primary" data-act="add">Add</button></div>`;
+    if (type === 'heatmap') html += '<p class="hint">The heatmap uses the first visible entity.</p>';
+    return html;
+  }
+
+  _tabAxes() {
+    const type = this._type();
+    const time = ['line', 'area', 'bar', 'sparkline'].includes(type);
+    const hasRight = (this._c.entities || []).some((e) => e.axis === 'right');
+    let html = '';
+    if (time) {
+      html += '<div class="h">Left Y axis</div>';
+      html += this._fields([
+        { p: 'y_axis.min', l: 'Min', t: 'number' },
+        { p: 'y_axis.max', l: 'Max', t: 'number' },
+        { p: 'y_axis.unit', l: 'Unit on labels', t: 'text', ph: 'none' },
+        { p: 'y_axis.decimals', l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+      ]);
+      if (hasRight) {
+        html += '<div class="h">Right Y axis</div>';
+        html += this._fields([
+          { p: 'y_axis_right.min', l: 'Min', t: 'number' },
+          { p: 'y_axis_right.max', l: 'Max', t: 'number' },
+          { p: 'y_axis_right.unit', l: 'Unit on labels', t: 'text', ph: 'none' },
+          { p: 'y_axis_right.decimals', l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+        ]);
+      } else {
+        html += '<p class="hint">Tip: set an entity\'s "Y axis" to Right to get a second axis.</p>';
+      }
+    }
+    if (type === 'gauge') {
+      html += '<div class="h">Gauge</div>';
+      html += this._fields([
+        { p: 'gauge.min', l: 'Min', t: 'number' },
+        { p: 'gauge.max', l: 'Max', t: 'number' },
+        { p: 'gauge.thickness', l: 'Thickness (0.05–0.4)', t: 'number', min: 0.05, max: 0.4, step: 0.01, ph: '0.16' },
+        { p: 'gauge.needle', l: 'Needle', t: 'bool' },
+        { p: 'gauge.show_min_max', l: 'Show min/max labels', t: 'bool' },
+        { p: 'gauge.show_name', l: 'Show name', t: 'bool' },
+      ]);
+    }
+    if (type === 'heatmap') {
+      html += '<div class="h">Heatmap colors</div>';
+      html += this._fields([
+        { p: 'heatmap.scheme', l: 'Color scheme', t: 'select', o: OPT.scheme },
+        { p: 'heatmap.color_min', l: 'Low color (overrides scheme)', t: 'color', def: '#0b132b' },
+        { p: 'heatmap.color_mid', l: 'Mid color (optional)', t: 'color', def: '#7209b7' },
+        { p: 'heatmap.color_max', l: 'High color', t: 'color', def: '#f72585' },
+        { p: 'heatmap.min', l: 'Scale min', t: 'number' },
+        { p: 'heatmap.max', l: 'Scale max', t: 'number' },
+      ]);
+    }
+    if (type === 'donut') {
+      html += '<div class="h">Donut</div>';
+      html += this._fields([
+        { p: 'donut_width', l: 'Ring width (0.1–0.9)', t: 'number', min: 0.1, max: 0.9, step: 0.05, ph: '0.38' },
+        { p: 'donut_label', l: 'Center label', t: 'text', ph: 'Total' },
+      ]);
+    }
+    if (type !== 'pie' && type !== 'donut') {
+      html += '<div class="h">Thresholds</div>';
+      html += '<p class="hint">Values at or above a threshold use its color (gauge arcs, heatmap, and lines/bars when "color by threshold" is on).</p>';
+      (this._c.thresholds || []).forEach((th, i) => {
+        html += `<div class="th">
+          <input type="number" step="any" data-p="thresholds.${i}.value" data-t="number" value="${esc(th.value)}" placeholder="Value">
+          <input type="color" data-p="thresholds.${i}.color" data-t="color" value="${toHex(resolveColor(this, th.color, '#ef476f'))}">
+          <input type="text" data-p="thresholds.${i}.label" data-t="text" value="${esc(th.label || '')}" placeholder="Label (optional)">
+          <button class="btn icon" data-act="del-th" data-i="${i}" title="Remove">✕</button></div>`;
+      });
+      html += '<button class="btn" data-act="add-th">+ Add threshold</button>';
+      html += '<div style="height:10px"></div>';
+      html += this._fields([
+        { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge' },
+        { p: 'show.thresholds', l: 'Show threshold lines', t: 'bool', if: () => time },
+        { p: 'show.threshold_bands', l: 'Shade threshold bands', t: 'bool', if: () => time },
+        { p: 'fit_thresholds', l: 'Always fit thresholds in view', t: 'bool', if: () => time },
+        { p: 'gauge.show_segments', l: 'Show colored segments', t: 'bool', if: () => type === 'gauge' },
+      ]);
+    }
+    return html;
+  }
+
+  _tabStyle() {
+    const type = this._type();
+    const time = ['line', 'area', 'bar', 'sparkline'].includes(type);
+    let html = '';
+    if (time) {
+      html += '<div class="h">Lines & bars</div>';
+      html += this._fields([
+        { p: 'curve', l: 'Curve', t: 'select', o: OPT.curve },
+        { p: 'line_width', l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5 },
+        { p: 'fill_opacity', l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, ph: type === 'area' ? '0.3' : '0' },
+        { p: 'bar_width', l: 'Bar width (0–1)', t: 'number', min: 0.05, max: 1, step: 0.05, ph: '0.78', if: () => this._hasBars() },
+        { p: 'bar_radius', l: 'Bar corner radius', t: 'number', min: 0, max: 20, step: 1, ph: 'auto', if: () => this._hasBars() },
+      ]);
+    }
+    html += '<div class="h">Show</div>';
+    html += this._fields([
+      { p: 'show.header', l: 'Header', t: 'bool', rr: true },
+      { p: 'show.states', l: 'Current values', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
+      { p: 'show.legend', l: 'Legend', t: 'bool', if: () => !['gauge', 'sparkline'].includes(type), rr: true },
+      { p: 'show.legend_values', l: 'Min / avg / max in legend', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.tooltip', l: 'Tooltip on hover', t: 'bool', if: () => type !== 'gauge' },
+      { p: 'show.grid', l: 'Grid lines', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.x_axis', l: 'X axis labels', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.y_axis', l: 'Y axis labels', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.points', l: 'Data points', t: 'bool', if: () => time },
+      { p: 'show.min_max', l: 'Min / max markers', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.average', l: 'Average line', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.pie_labels', l: 'Percent labels', t: 'bool', if: () => type === 'pie' || type === 'donut' },
+      { p: 'show.glow', l: 'Neon glow', t: 'bool', if: () => time || type === 'gauge' },
+    ]);
+    html += '<div class="h">Behaviour & look</div>';
+    html += this._fields([
+      { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },
+      { p: 'decimals', l: 'Decimals (all values)', t: 'number', min: 0, max: 6, step: 1 },
+      { p: 'zoom', l: 'Drag to zoom (double-click resets)', t: 'bool', if: () => time },
+      { p: 'animate', l: 'Animations', t: 'bool' },
+      { p: 'transparent', l: 'Transparent card background', t: 'bool' },
+      { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },
+    ]);
+    return html;
+  }
+
+  _render() {
+    if (!this._config) return;
+    this._rendered = true;
+    const tabs = [['chart', 'Chart'], ['entities', `Entities (${(this._c.entities || []).length})`], ['axes', 'Axes & colors'], ['style', 'Appearance']];
+    const body = this._tab === 'entities' ? this._tabEntities()
+      : this._tab === 'axes' ? this._tabAxes()
+        : this._tab === 'style' ? this._tabStyle() : this._tabChart();
+    const states = this._hass ? Object.keys(this._hass.states).sort() : [];
+    const scrollY = this.shadowRoot.querySelector('.body') ? window.scrollY : null;
+    this.shadowRoot.innerHTML = `<style>${EDITOR_CSS}</style>
+      <div class="tabs">${tabs.map(([k, l]) => `<button class="tab${k === this._tab ? ' on' : ''}" data-act="tab" data-v="${k}">${l}</button>`).join('')}</div>
+      <div class="body">${body}</div>
+      <datalist id="ng-entities">${states.map((id) => `<option value="${esc(id)}">${esc(this._hass.states[id].attributes.friendly_name || '')}</option>`).join('')}</datalist>`;
+    if (scrollY != null) window.scrollTo(0, scrollY);
+  }
+}
+
+// ---- index.js ----
+/* ---------------------------------------------------------------------------
+ * index.js — registration.
+ * ------------------------------------------------------------------------- */
+
+if (!customElements.get('nightgraph-card')) customElements.define('nightgraph-card', NightGraphCard);
+if (!customElements.get('nightgraph-card-editor')) customElements.define('nightgraph-card-editor', NightGraphCardEditor);
+
+window.customCards = window.customCards || [];
+if (!window.customCards.some((c) => c.type === 'nightgraph-card')) {
+  window.customCards.push({
+    type: 'nightgraph-card',
+    name: 'NightGraph',
+    description: 'Fast canvas charts: line, area, bar, sparkline, gauge, pie, donut and heatmap — from history or long-term statistics.',
+    preview: true,
+    documentationURL: 'https://github.com/nattgud/ha-nightgraph',
+  });
+}
+
+// eslint-disable-next-line no-console
+console.info(`%c NIGHTGRAPH %c v${NG_VERSION} `, 'color:#fff;background:#3a0ca3;font-weight:700;border-radius:3px 0 0 3px;padding:2px 4px', 'color:#3a0ca3;background:#4cc9f0;font-weight:700;border-radius:0 3px 3px 0;padding:2px 4px');
+
+})();

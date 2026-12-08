@@ -1,0 +1,175 @@
+# NightGraph
+
+Fast, good-looking charts for Home Assistant dashboards. NightGraph draws everything itself on a `<canvas>` with zero dependencies, so it loads quickly and handles many data points without slowing down.
+
+![NightGraph cards](docs/screenshot.jpg)
+
+## Features
+
+- **8 chart types:** line, area, bar, sparkline, gauge, pie, donut and heatmap.
+- **Two data sources:** recorder **history** (every state change) or **long-term statistics** (5-minute/hourly/daily/weekly/monthly aggregates that are kept forever, which is ideal for energy).
+- **Graphical editor:** pick the chart type from tiles, add entities, and set colors, axes, thresholds and display options. No YAML needed.
+- **Mixed charts:** draw each entity as a line, area or bar on the same chart, with a second Y axis on the right.
+- **Bar grouping:** group into 5 min, 15 min, hour, day, week, month or year buckets, using mean (time weighted), min, max, median, first, last, sum, count or delta (for counters/meters). Bars can be stacked.
+- **Thresholds:** dashed lines with labels, shaded bands, threshold-colored lines/bars/gauges/heatmaps.
+- **Interactive:** hover/tap tooltips, drag to zoom (double-click to reset), click the legend to hide series, click a value to open the entity's details.
+- **Live:** new states appear instantly without re-fetching.
+- **Extras:** min/max markers, average lines, min/avg/max in the legend, smooth/linear/step curves, dash patterns, neon glow, attributes as series, multiply/offset/invert transforms, calendar periods (today, this week, last month…).
+- Follows your Home Assistant theme (light and dark).
+
+## Installation
+
+### Marketplace (recommended)
+
+1. In Home Assistant, go to **Settings → Marketplace**.
+2. Select **Add from link** and enter `https://github.com/nattgud/ha-nightgraph`. If asked for the type, choose **Dashboard**.
+3. Open **NightGraph** and select **Download**.
+4. Reload the browser.
+
+The Marketplace adds the dashboard resource for you.
+
+### Manual
+
+1. Download `ha-nightgraph.js` from the [latest release](https://github.com/nattgud/ha-nightgraph/releases/latest).
+2. Copy it to `<config>/www/ha-nightgraph.js`.
+3. Under **Settings → Dashboards → ⋮ → Resources**, add `/local/ha-nightgraph.js` as a **JavaScript module**.
+
+## Usage
+
+Edit a dashboard, select **Add card**, and search for **NightGraph**. Everything can be set in the visual editor:
+
+![Editor](docs/editor.jpg)
+
+### YAML examples
+
+```yaml
+# Temperature, last 48 h, humidity on a right-hand axis
+type: custom:nightgraph-card
+title: Climate
+chart_type: line
+hours_to_show: 48
+entities:
+  - sensor.living_room_temperature
+  - entity: sensor.outdoor_temperature
+    type: area
+  - entity: sensor.living_room_humidity
+    axis: right
+    dash: 4 4
+show:
+  min_max: true
+```
+
+```yaml
+# Daily energy this month, stacked, from long-term statistics
+type: custom:nightgraph-card
+title: Energy per day
+chart_type: bar
+source: statistics
+span: this_month
+period: day
+stacked: true
+entities:
+  - sensor.heat_pump_energy
+  - sensor.ev_charger_energy
+  - sensor.household_energy
+```
+
+```yaml
+# CO₂ gauge with colored segments
+type: custom:nightgraph-card
+chart_type: gauge
+gauge: { min: 400, max: 1600, needle: true }
+thresholds:
+  - { value: 0, color: '#06d6a0' }
+  - { value: 800, color: '#ffb703' }
+  - { value: 1000, color: '#ef476f' }
+entities:
+  - sensor.office_co2
+```
+
+```yaml
+# Two weeks of outdoor temperature by hour of day
+type: custom:nightgraph-card
+title: Outdoor temperature
+chart_type: heatmap
+source: statistics
+hours_to_show: 336
+heatmap: { scheme: thermal }
+entities:
+  - sensor.outdoor_temperature
+```
+
+## Configuration reference
+
+### Card
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `chart_type` | `line` | `line`, `area`, `bar`, `sparkline`, `gauge`, `pie`, `donut`, `heatmap` |
+| `title` | | Card title |
+| `entities` | | List of entity ids, or objects (see below) |
+| `span` | `rolling` | `rolling`, `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year` |
+| `hours_to_show` | `24` | Window length when `span: rolling` |
+| `source` | `history` | `history` or `statistics` |
+| `period` | `auto` | Bucket size for bars and statistics: `5minute`, `15minute`, `hour`, `day`, `week`, `month`, `year` |
+| `stat_type` | `auto` | `mean`, `min`, `max`, `change`, `sum`, `state`. `auto` uses `change` for meters and `mean` for everything else |
+| `aggregate` | `auto` | How history is grouped into bars or heatmap cells: `mean`, `min`, `max`, `median`, `first`, `last`, `sum`, `delta`, `count`. `auto` uses `delta` for counters and `mean` for everything else |
+| `stacked` | `false` | Stack bars |
+| `height` | `200` | Chart height in px |
+| `refresh_interval` | auto | Seconds between full reloads (live states are added in between) |
+| `curve` | `smooth` | `smooth`, `linear`, `step` |
+| `line_width` | `2` | |
+| `fill_opacity` | | Area fill opacity (0–1) |
+| `bar_width` / `bar_radius` | `0.78` / auto | Bar width as a fraction of its slot, and corner radius |
+| `decimals` | auto | Decimals for all values |
+| `thresholds` | | List of `{value, color, label}` |
+| `color_by_threshold` | `false` | Color lines, bars and heatmaps by threshold |
+| `fit_thresholds` | `false` | Always include thresholds in the Y range |
+| `zoom` | `true` | Drag to zoom |
+| `animate` | `true` | Entry animations |
+| `transparent` | `false` | No card background |
+| `click_opens_more_info` | `true` | |
+| `y_axis` / `y_axis_right` | | `{min, max, unit, decimals}` |
+| `gauge` | | `{min, max, needle, thickness, show_min_max, show_name, show_segments}` |
+| `heatmap` | | `{scheme: mono/thermal/viridis/night/ocean/fire, color_min, color_mid, color_max, colors: [...], min, max}` |
+| `donut_width` / `donut_label` | | Ring width (0–1) and center text |
+| `show` | | See below |
+
+`show` options: `header`, `states`, `legend`, `legend_position` (`bottom`/`top`), `legend_values`, `tooltip`, `grid`, `x_axis`, `y_axis`, `points`, `min_max`, `average`, `thresholds`, `threshold_bands`, `glow`, `pie_labels`.
+
+### Entity
+
+| Option | Description |
+| --- | --- |
+| `entity` | Entity id, or an external statistic id such as `tibber:energy_consumption` |
+| `name`, `color`, `unit`, `decimals` | Display overrides. `color` accepts any CSS color or `var(--x)` |
+| `type` | `line`, `area` or `bar`, to mix types in one chart |
+| `axis` | `left` or `right` |
+| `attribute` | Chart an attribute instead of the state |
+| `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
+| `multiply`, `offset`, `invert` | Transform values |
+| `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
+| `min`, `max` | Gauge range for this entity |
+| `hidden`, `hide_state` | Hide the series, or only its value in the header |
+
+### Theming
+
+The card uses your theme colors. You can also set `--ng-grid-color` and `--ng-tooltip-background`.
+
+## Development
+
+```bash
+node build.mjs          # builds dist/ha-nightgraph.js from src/
+node test/serve.mjs     # test bench with a simulated Home Assistant at http://localhost:5173/test/
+```
+
+The source has no dependencies:
+
+- `src/engine.js`: the canvas renderer
+- `src/data.js`: history and statistics fetching and aggregation
+- `src/card.js`: the card
+- `src/editor.js`: the visual editor
+
+## License
+
+MIT

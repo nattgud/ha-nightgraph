@@ -1,0 +1,339 @@
+/* ---------------------------------------------------------------------------
+ * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
+ * ------------------------------------------------------------------------- */
+
+const MIN = 60e3;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+const PALETTE = [
+  '#4cc9f0', '#f72585', '#80ed99', '#ffb703', '#9d4edd', '#fb8500',
+  '#2ec4b6', '#ef476f', '#06d6a0', '#118ab2', '#ffd166', '#c77dff',
+];
+
+const clamp = (v, lo, hi) => (v < lo ? lo : v > hi ? hi : v);
+const isNum = (v) => typeof v === 'number' && isFinite(v);
+const clone = (o) => (o === undefined ? undefined : JSON.parse(JSON.stringify(o)));
+
+function getPath(obj, path) {
+  let cur = obj;
+  for (const k of String(path).split('.')) {
+    if (cur == null) return undefined;
+    cur = cur[k];
+  }
+  return cur;
+}
+
+/** Set a dotted path. `undefined` deletes the key and prunes empty parent objects. */
+function setPath(obj, path, value) {
+  const keys = String(path).split('.');
+  const stack = [];
+  let cur = obj;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const k = keys[i];
+    const nextIsIndex = /^\d+$/.test(keys[i + 1]);
+    if (cur[k] == null || typeof cur[k] !== 'object') {
+      if (value === undefined) return obj;
+      cur[k] = nextIsIndex ? [] : {};
+    }
+    stack.push([cur, k]);
+    cur = cur[k];
+  }
+  const last = keys[keys.length - 1];
+  if (value === undefined) {
+    if (Array.isArray(cur)) cur[last] = undefined;
+    else delete cur[last];
+    for (let i = stack.length - 1; i >= 0; i--) {
+      const [parent, k] = stack[i];
+      const v = parent[k];
+      if (v && !Array.isArray(v) && typeof v === 'object' && Object.keys(v).length === 0) delete parent[k];
+      else break;
+    }
+  } else {
+    cur[last] = value;
+  }
+  return obj;
+}
+
+/* ----------------------------- colors ---------------------------------- */
+
+let _colorCtx;
+function colorCtx() {
+  if (!_colorCtx) _colorCtx = document.createElement('canvas').getContext('2d');
+  return _colorCtx;
+}
+
+/** Turn config color (hex, rgb(), name, [r,g,b], var(--x)) into something canvas understands. */
+function resolveColor(el, c, fallback) {
+  if (c == null || c === '') return fallback;
+  if (Array.isArray(c)) return `rgb(${c.slice(0, 3).join(',')})`;
+  c = String(c).trim();
+  const m = c.match(/^var\(\s*(--[^,\s)]+)\s*(?:,\s*(.+))?\)$/);
+  if (m) {
+    const v = el ? getComputedStyle(el).getPropertyValue(m[1]).trim() : '';
+    if (v) return resolveColor(el, v, fallback);
+    return m[2] ? resolveColor(el, m[2], fallback) : fallback;
+  }
+  if (/^\d+\s*,\s*\d+\s*,\s*\d+$/.test(c)) return `rgb(${c})`;
+  return c;
+}
+
+const _parsed = new Map();
+function parseColor(c) {
+  if (_parsed.has(c)) return _parsed.get(c);
+  const ctx = colorCtx();
+  ctx.fillStyle = '#000';
+  ctx.fillStyle = c;
+  const s = ctx.fillStyle;
+  let out = [0, 0, 0, 1];
+  if (s[0] === '#') {
+    out = [parseInt(s.slice(1, 3), 16), parseInt(s.slice(3, 5), 16), parseInt(s.slice(5, 7), 16), 1];
+  } else {
+    const mm = s.match(/rgba?\(([^)]+)\)/);
+    if (mm) {
+      const p = mm[1].split(',').map(Number);
+      out = [p[0], p[1], p[2], p.length > 3 ? p[3] : 1];
+    }
+  }
+  if (_parsed.size > 500) _parsed.clear();
+  _parsed.set(c, out);
+  return out;
+}
+
+function rgba(c, a) {
+  const p = parseColor(c);
+  return `rgba(${p[0]},${p[1]},${p[2]},${+(p[3] * a).toFixed(3)})`;
+}
+
+function mixColor(a, b, t) {
+  const p = parseColor(a);
+  const q = parseColor(b);
+  const f = (i) => Math.round(p[i] + (q[i] - p[i]) * t);
+  return `rgba(${f(0)},${f(1)},${f(2)},${+(p[3] + (q[3] - p[3]) * t).toFixed(3)})`;
+}
+
+/** Interpolate along a list of colors, t in [0,1]. */
+function scaleColor(colors, t) {
+  if (colors.length === 1) return colors[0];
+  t = clamp(isNum(t) ? t : 0, 0, 1) * (colors.length - 1);
+  const i = Math.min(Math.floor(t), colors.length - 2);
+  return mixColor(colors[i], colors[i + 1], t - i);
+}
+
+function toHex(c) {
+  const p = parseColor(c);
+  return '#' + p.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join('');
+}
+
+/** Pick the threshold color for a value (highest threshold whose value <= v). */
+function thresholdColor(thresholds, v, base) {
+  let col = base;
+  if (!thresholds || !isNum(v)) return col;
+  for (const th of thresholds) if (v >= th.value) col = th.color;
+  return col;
+}
+
+/* ----------------------------- numbers --------------------------------- */
+
+const _nf = new Map();
+function numberFormat(locale, opts) {
+  const key = locale + JSON.stringify(opts);
+  let f = _nf.get(key);
+  if (!f) {
+    try { f = new Intl.NumberFormat(locale, opts); } catch (e) { f = new Intl.NumberFormat('en', opts); }
+    _nf.set(key, f);
+  }
+  return f;
+}
+
+function autoDecimals(v) {
+  const a = Math.abs(v);
+  if (a === 0 || a >= 100) return 0;
+  if (a >= 10) return 1;
+  if (a >= 1) return 2;
+  return 3;
+}
+
+function fmtNum(v, decimals, locale) {
+  if (v == null || !isFinite(v)) return '–';
+  const d = decimals == null || decimals === '' ? autoDecimals(v) : +decimals;
+  return numberFormat(locale || 'en', { maximumFractionDigits: d, minimumFractionDigits: 0 }).format(v);
+}
+
+/** Axis tick label: decimals derived from the step, compact notation for huge numbers. */
+function fmtTick(v, step, locale, decimals) {
+  if (Math.abs(v) >= 1e5) {
+    return numberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 }).format(v);
+  }
+  let d = decimals;
+  if (d == null || d === '') {
+    d = Math.max(0, Math.ceil(-Math.log10(step) - 1e-9));
+    if (Math.abs(Math.round(step * 10 ** d) - step * 10 ** d) > 1e-6) d++;
+  }
+  return numberFormat(locale, { maximumFractionDigits: d, minimumFractionDigits: d }).format(v);
+}
+
+function niceStep(range, count) {
+  const raw = range / Math.max(1, count);
+  const mag = 10 ** Math.floor(Math.log10(raw));
+  const n = raw / mag;
+  const s = n <= 1 ? 1 : n <= 2 ? 2 : n <= 2.5 ? 2.5 : n <= 5 ? 5 : 10;
+  return s * mag;
+}
+
+/** Nice ticks for [min,max]. fixedMin/fixedMax pin the ends. */
+function niceTicks(min, max, count, fixedMin, fixedMax) {
+  if (!isFinite(min) || !isFinite(max)) { min = 0; max = 1; }
+  if (min === max) {
+    const d = Math.abs(min) * 0.1 || 1;
+    if (!isNum(fixedMin)) min -= d;
+    if (!isNum(fixedMax)) max += d;
+  }
+  if (isNum(fixedMin)) min = fixedMin;
+  if (isNum(fixedMax)) max = fixedMax;
+  if (max <= min) max = min + 1;
+  const step = niceStep(max - min, count);
+  const lo = isNum(fixedMin) ? fixedMin : Math.floor(min / step + 1e-9) * step;
+  const hi = isNum(fixedMax) ? fixedMax : Math.ceil(max / step - 1e-9) * step;
+  const ticks = [];
+  for (let v = Math.ceil(lo / step - 1e-9) * step; v <= hi + step * 1e-9; v += step) {
+    ticks.push(+v.toFixed(12));
+  }
+  return { min: lo, max: hi, step, ticks };
+}
+
+/* ------------------------------- time ---------------------------------- */
+
+const _df = new Map();
+function dateFormat(locale, opts) {
+  const key = locale + JSON.stringify(opts);
+  let f = _df.get(key);
+  if (!f) {
+    try { f = new Intl.DateTimeFormat(locale, opts); } catch (e) { f = new Intl.DateTimeFormat('en', opts); }
+    _df.set(key, f);
+  }
+  return f;
+}
+
+function startOfDay(t) { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
+function startOfWeek(t) {
+  const d = new Date(startOfDay(t));
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
+  return d.getTime();
+}
+function startOfMonth(t) { const d = new Date(startOfDay(t)); d.setDate(1); return d.getTime(); }
+function startOfYear(t) { const d = new Date(startOfMonth(t)); d.setMonth(0); return d.getTime(); }
+function addUnit(t, unit, n = 1) {
+  const d = new Date(t);
+  switch (unit) {
+    case '5minute': return t + 5 * MIN * n;
+    case '15minute': return t + 15 * MIN * n;
+    case 'hour': d.setHours(d.getHours() + n); return d.getTime();
+    case 'day': d.setDate(d.getDate() + n); return d.getTime();
+    case 'week': d.setDate(d.getDate() + 7 * n); return d.getTime();
+    case 'month': d.setMonth(d.getMonth() + n); return d.getTime();
+    case 'year': d.setFullYear(d.getFullYear() + n); return d.getTime();
+    default: return t + n * HOUR;
+  }
+}
+function floorUnit(t, unit) {
+  switch (unit) {
+    case '5minute': return Math.floor(t / (5 * MIN)) * 5 * MIN;
+    case '15minute': return Math.floor(t / (15 * MIN)) * 15 * MIN;
+    case 'hour': { const d = new Date(t); d.setMinutes(0, 0, 0); return d.getTime(); }
+    case 'day': return startOfDay(t);
+    case 'week': return startOfWeek(t);
+    case 'month': return startOfMonth(t);
+    case 'year': return startOfYear(t);
+    default: return t;
+  }
+}
+const UNIT_MS = { '5minute': 5 * MIN, '15minute': 15 * MIN, hour: HOUR, day: DAY, week: 7 * DAY, month: 30 * DAY, year: 365 * DAY };
+
+/** Calendar-aligned tick positions for a time range. */
+function timeTicks(start, end, maxTicks) {
+  const span = end - start;
+  const steps = [
+    [MIN, 'ms'], [5 * MIN, 'ms'], [10 * MIN, 'ms'], [15 * MIN, 'ms'], [30 * MIN, 'ms'],
+    [HOUR, 'ms'], [2 * HOUR, 'ms'], [3 * HOUR, 'ms'], [6 * HOUR, 'ms'], [12 * HOUR, 'ms'],
+    [1, 'day'], [2, 'day'], [7, 'week'], [1, 'month'], [3, 'month'], [6, 'month'], [1, 'year'],
+  ];
+  let pick = steps[steps.length - 1];
+  for (const s of steps) {
+    const approx = s[1] === 'ms' ? s[0] : s[0] * UNIT_MS[s[1] === 'week' ? 'day' : s[1]];
+    if (span / approx <= maxTicks) { pick = s; break; }
+  }
+  const ticks = [];
+  const [n, kind] = pick;
+  if (kind === 'ms') {
+    const off = -new Date(start).getTimezoneOffset() * MIN;
+    for (let t = Math.ceil((start + off) / n) * n - off; t <= end && ticks.length < 500; t += n) ticks.push(t);
+    return { ticks, unit: n >= DAY ? 'day' : 'time' };
+  }
+  let t;
+  if (kind === 'day') { t = startOfDay(start); if (t < start) t = addUnit(t, 'day'); }
+  if (kind === 'week') { t = startOfWeek(start); if (t < start) t = addUnit(t, 'week'); }
+  if (kind === 'month') {
+    t = startOfMonth(start);
+    while (t < start || new Date(t).getMonth() % n) t = addUnit(t, 'month');
+  }
+  if (kind === 'year') { t = startOfYear(start); if (t < start) t = addUnit(t, 'year'); }
+  for (; t <= end && ticks.length < 500; t = addUnit(t, kind === 'week' ? 'week' : kind, kind === 'week' ? 1 : n)) ticks.push(t);
+  return { ticks, unit: kind === 'week' ? 'day' : kind };
+}
+
+function fmtTimeTick(t, unit, locale) {
+  const d = new Date(t);
+  if (unit === 'time') {
+    if (d.getHours() === 0 && d.getMinutes() === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
+    return dateFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(d);
+  }
+  if (unit === 'day') return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
+  if (unit === 'month') {
+    return d.getMonth() === 0
+      ? dateFormat(locale, { month: 'short', year: 'numeric' }).format(d)
+      : dateFormat(locale, { month: 'short' }).format(d);
+  }
+  return String(d.getFullYear());
+}
+
+function fmtDateTime(t, locale, unit) {
+  const d = new Date(t);
+  if (unit === 'month') return dateFormat(locale, { month: 'long', year: 'numeric' }).format(d);
+  if (unit === 'year') return String(d.getFullYear());
+  if (unit === 'day' || unit === 'week') return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(d);
+  return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
+}
+
+/* ------------------------- state value parsing ------------------------- */
+
+const ON_STATES = new Set(['on', 'open', 'opening', 'home', 'true', 'detected', 'unlocked', 'playing', 'heat', 'cool', 'heat_cool', 'auto', 'active', 'wet', 'motion', 'occupied', 'problem', 'charging']);
+const OFF_STATES = new Set(['off', 'closed', 'closing', 'not_home', 'away', 'false', 'clear', 'locked', 'idle', 'paused', 'standby', 'inactive', 'dry', 'not_charging']);
+
+function toNumber(s) {
+  if (s == null) return null;
+  if (typeof s === 'number') return isFinite(s) ? s : null;
+  if (typeof s === 'boolean') return s ? 1 : 0;
+  const str = String(s).trim();
+  if (str === '' || str === 'unknown' || str === 'unavailable' || str === 'none') return null;
+  const n = Number(str);
+  if (isFinite(n)) return n;
+  const low = str.toLowerCase();
+  if (ON_STATES.has(low)) return 1;
+  if (OFF_STATES.has(low)) return 0;
+  return null;
+}
+
+function binarySearch(points, t) {
+  // index of last point with p[0] <= t, or -1
+  let lo = 0;
+  let hi = points.length - 1;
+  let ans = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (points[mid][0] <= t) { ans = mid; lo = mid + 1; } else hi = mid - 1;
+  }
+  return ans;
+}
+
+function easeOutCubic(t) { return 1 - (1 - t) ** 3; }

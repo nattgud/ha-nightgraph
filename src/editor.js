@@ -1,0 +1,518 @@
+/* ---------------------------------------------------------------------------
+ * editor.js — <nightgraph-card-editor>, the graphical configuration UI.
+ * Plain DOM, no framework. Schema driven.
+ * ------------------------------------------------------------------------- */
+
+const ICONS = {
+  line: '<path d="M3 17l5-6 4 3 5-7 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>',
+  area: '<path d="M3 18l5-6 4 3 5-7 4 4v6z" fill="currentColor" opacity=".35"/><path d="M3 18l5-6 4 3 5-7 4 4" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"/>',
+  bar: '<rect x="4" y="11" width="3.5" height="9" rx="1" fill="currentColor"/><rect x="10.2" y="5" width="3.5" height="15" rx="1" fill="currentColor"/><rect x="16.5" y="9" width="3.5" height="11" rx="1" fill="currentColor"/>',
+  sparkline: '<text x="3" y="9" font-size="7" font-weight="700" fill="currentColor">21°</text><path d="M3 19l4-3 3 1 4-4 3 2 4-3v8H3z" fill="currentColor" opacity=".35"/><path d="M3 19l4-3 3 1 4-4 3 2 4-3" fill="none" stroke="currentColor" stroke-width="1.6"/>',
+  gauge: '<path d="M5 17a7.5 7.5 0 1 1 14 0" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" opacity=".35"/><path d="M5 17a7.5 7.5 0 0 1 9.5-9.3" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round"/><path d="M12 14l3.5-4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>',
+  pie: '<path d="M12 3a9 9 0 1 0 9 9h-9z" fill="currentColor" opacity=".45"/><path d="M14 1.5a9 9 0 0 1 8.5 8.5H14z" fill="currentColor"/>',
+  donut: '<circle cx="12" cy="12" r="7.5" fill="none" stroke="currentColor" stroke-width="4" opacity=".35"/><path d="M12 4.5a7.5 7.5 0 0 1 7.5 7.5" fill="none" stroke="currentColor" stroke-width="4"/>',
+  heatmap: '<g fill="currentColor"><rect x="3" y="3" width="5" height="5" rx="1" opacity=".3"/><rect x="9.5" y="3" width="5" height="5" rx="1" opacity=".7"/><rect x="16" y="3" width="5" height="5" rx="1"/><rect x="3" y="9.5" width="5" height="5" rx="1" opacity=".8"/><rect x="9.5" y="9.5" width="5" height="5" rx="1" opacity=".45"/><rect x="16" y="9.5" width="5" height="5" rx="1" opacity=".2"/><rect x="3" y="16" width="5" height="5" rx="1" opacity=".55"/><rect x="9.5" y="16" width="5" height="5" rx="1"/><rect x="16" y="16" width="5" height="5" rx="1" opacity=".6"/></g>',
+};
+const TYPE_LABELS = { line: 'Line', area: 'Area', bar: 'Bar', sparkline: 'Sparkline', gauge: 'Gauge', pie: 'Pie', donut: 'Donut', heatmap: 'Heatmap' };
+
+const OPT = {
+  span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year']],
+  source: [['history', 'History (recorder states)'], ['statistics', 'Long-term statistics']],
+  period: [['auto', 'Auto'], ['5minute', '5 minutes'], ['15minute', '15 minutes'], ['hour', 'Hour'], ['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']],
+  stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
+  aggregate: [['auto', 'Auto'], ['mean', 'Mean (time weighted)'], ['min', 'Min'], ['max', 'Max'], ['median', 'Median'], ['first', 'First'], ['last', 'Last'], ['sum', 'Sum of samples'], ['delta', 'Delta (increase, for counters)'], ['count', 'Count of changes']],
+  curve: [['smooth', 'Smooth'], ['linear', 'Linear'], ['step', 'Step']],
+  legend_position: [['bottom', 'Bottom'], ['top', 'Top']],
+  series_type: [['', 'Same as chart'], ['line', 'Line'], ['area', 'Area'], ['bar', 'Bar']],
+  axis: [['left', 'Left'], ['right', 'Right']],
+  scheme: [['mono', 'Entity color'], ['thermal', 'Thermal'], ['viridis', 'Viridis'], ['night', 'Night'], ['ocean', 'Ocean'], ['fire', 'Fire']],
+};
+
+const EDITOR_CSS = `
+:host { display: block; --ng-accent: var(--primary-color, #03a9f4); }
+* { box-sizing: border-box; }
+.tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--divider-color, #444); margin-bottom: 14px; overflow-x: auto; }
+.tab { background: none; border: none; color: var(--secondary-text-color); font: inherit; font-size: 14px; font-weight: 500; padding: 10px 12px; cursor: pointer; border-bottom: 2px solid transparent; white-space: nowrap; }
+.tab.on { color: var(--ng-accent); border-bottom-color: var(--ng-accent); }
+.types { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 16px; }
+.tile { display: flex; flex-direction: column; align-items: center; gap: 4px; padding: 10px 4px 8px; border-radius: 12px; cursor: pointer; border: 1px solid var(--divider-color, #444); background: none; color: var(--secondary-text-color); font: inherit; font-size: 12px; }
+.tile svg { width: 28px; height: 28px; }
+.tile.on { border-color: var(--ng-accent); color: var(--ng-accent); background: color-mix(in srgb, var(--ng-accent) 10%, transparent); }
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 12px 14px; }
+.full { grid-column: 1 / -1; }
+.f { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.f > span { font-size: 12px; color: var(--secondary-text-color); }
+.f small { font-size: 11px; color: var(--secondary-text-color); opacity: .8; }
+input, select { width: 100%; font: inherit; font-size: 14px; color: var(--primary-text-color); background: var(--secondary-background-color, rgba(127,127,127,.12)); border: 1px solid var(--divider-color, #444); border-radius: 8px; padding: 8px 10px; min-height: 38px; }
+input:focus, select:focus { outline: none; border-color: var(--ng-accent); }
+.sw { display: flex; align-items: center; gap: 10px; cursor: pointer; font-size: 14px; color: var(--primary-text-color); min-height: 38px; }
+.sw input { display: none; }
+.sw i { width: 34px; height: 20px; border-radius: 10px; background: var(--divider-color, #555); position: relative; flex: none; transition: background .15s; }
+.sw i::after { content: ''; position: absolute; left: 3px; top: 3px; width: 14px; height: 14px; border-radius: 50%; background: #fff; transition: left .15s; }
+.sw input:checked + i { background: var(--ng-accent); }
+.sw input:checked + i::after { left: 17px; }
+.color { display: flex; gap: 6px; align-items: center; }
+.color input[type=color] { width: 46px; padding: 2px; flex: none; cursor: pointer; }
+.color .auto { font-size: 12px; color: var(--secondary-text-color); flex: 1; }
+.btn { font: inherit; font-size: 13px; border-radius: 8px; padding: 7px 12px; cursor: pointer; border: 1px solid var(--divider-color, #444); background: none; color: var(--primary-text-color); }
+.btn.primary { background: var(--ng-accent); border-color: var(--ng-accent); color: var(--text-primary-color, #fff); }
+.btn.icon { padding: 5px 9px; }
+.h { font-size: 13px; font-weight: 600; color: var(--primary-text-color); margin: 18px 0 8px; text-transform: uppercase; letter-spacing: .04em; opacity: .8; }
+.h:first-child { margin-top: 0; }
+.ent { border: 1px solid var(--divider-color, #444); border-radius: 12px; margin-bottom: 10px; overflow: hidden; }
+.ent-h { display: flex; align-items: center; gap: 10px; padding: 8px 10px; cursor: pointer; }
+.ent-h .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
+.ent-h .nm { flex: 1; min-width: 0; }
+.ent-h .nm b { display: block; font-weight: 500; font-size: 14px; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ent-h .nm small { color: var(--secondary-text-color); font-size: 12px; }
+.ent-b { padding: 4px 12px 14px; border-top: 1px solid var(--divider-color, #444); }
+.add { display: flex; gap: 8px; margin-top: 6px; }
+.add input { flex: 1; }
+.th { display: grid; grid-template-columns: 1fr 70px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.th input[type=color] { padding: 2px; cursor: pointer; }
+.hint { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; line-height: 1.4; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
+.chip { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 12px; border: 1px solid var(--divider-color, #444); background: none; color: var(--secondary-text-color); cursor: pointer; }
+.chip.on { border-color: var(--ng-accent); color: var(--ng-accent); }
+`;
+
+class NightGraphCardEditor extends HTMLElement {
+  constructor() {
+    super();
+    this._tab = 'chart';
+    this._open = new Set([0]);
+    this.attachShadow({ mode: 'open' });
+    this.shadowRoot.addEventListener('change', (e) => this._onInput(e, false));
+    this.shadowRoot.addEventListener('input', (e) => this._onInput(e, true));
+    this.shadowRoot.addEventListener('click', (e) => this._onClick(e));
+  }
+
+  setConfig(config) {
+    const incoming = JSON.stringify(config);
+    if (incoming === this._lastSent && this._rendered) return;
+    this._config = clone(config) || {};
+    if (Array.isArray(this._config.entities)) this._config.entities = normalizeEntities(this._config.entities);
+    this._render();
+  }
+
+  set hass(hass) {
+    const n = hass ? Object.keys(hass.states).length : 0;
+    const first = !this._hass;
+    this._hass = hass;
+    if (first || n !== this._nStates) {
+      this._nStates = n;
+      if (this._config) this._render();
+    }
+  }
+
+  /* ------------------------------ helpers ------------------------------ */
+
+  get _c() { return this._config; }
+  _type() { return this._c.chart_type || 'line'; }
+  _isTime() { return ['line', 'area', 'bar', 'sparkline'].includes(this._type()); }
+  _stats() { return (this._c.source || 'history') === 'statistics'; }
+  _hasBars() { return this._type() === 'bar' || (this._isTime() && (this._c.entities || []).some((e) => e.type === 'bar')); }
+  _val(p) {
+    const v = getPath(this._c, p);
+    if (v !== undefined) return v;
+    return /^entities\./.test(p) ? undefined : getPath(DEFAULTS, p);
+  }
+
+  _emit() {
+    const cfg = this._c;
+    if (Array.isArray(cfg.entities)) cfg.entities = cfg.entities.filter(Boolean);
+    if (Array.isArray(cfg.thresholds)) {
+      cfg.thresholds = cfg.thresholds.filter(Boolean);
+      if (!cfg.thresholds.length) delete cfg.thresholds;
+    }
+    this._lastSent = JSON.stringify(cfg);
+    this.dispatchEvent(new CustomEvent('config-changed', { detail: { config: clone(cfg) }, bubbles: true, composed: true }));
+  }
+
+  /* ------------------------------ events ------------------------------- */
+
+  _onInput(e, live) {
+    const el = e.target;
+    const p = el.dataset && el.dataset.p;
+    if (!p) return;
+    const t = el.dataset.t;
+    if (live && !(t === 'color' || t === 'bool' || t === 'range')) return;
+    if (!live && (t === 'color' || t === 'range')) return;
+    let v;
+    if (t === 'bool') v = el.checked;
+    else if (t === 'number' || t === 'range') v = el.value === '' ? undefined : +el.value;
+    else v = el.value === '' ? undefined : el.value;
+    if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
+    if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
+      // still default: keep config tidy
+    } else {
+      setPath(this._c, p, v);
+    }
+    if (/^entities\.\d+\.(entity|color|name)$/.test(p)) this._updateEntityHeader(+p.split('.')[1]);
+    if (t === 'color') {
+      const auto = el.parentElement.querySelector('.auto');
+      if (auto) auto.textContent = '';
+    }
+    this._emit();
+    if (el.dataset.rr) this._render();
+  }
+
+  _onClick(e) {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act;
+    const i = el.dataset.i !== undefined ? +el.dataset.i : null;
+    const c = this._c;
+    const ents = (c.entities = c.entities || []);
+    switch (act) {
+      case 'tab': this._tab = el.dataset.v; this._render(); return;
+      case 'type':
+        c.chart_type = el.dataset.v;
+        this._emit();
+        this._render();
+        return;
+      case 'hours':
+        c.span = 'rolling';
+        c.hours_to_show = +el.dataset.v;
+        this._emit();
+        this._render();
+        return;
+      case 'toggle':
+        if (this._open.has(i)) this._open.delete(i); else this._open.add(i);
+        this._render();
+        return;
+      case 'up':
+      case 'down': {
+        e.stopPropagation();
+        const j = act === 'up' ? i - 1 : i + 1;
+        if (j < 0 || j >= ents.length) return;
+        [ents[i], ents[j]] = [ents[j], ents[i]];
+        this._open = new Set([j]);
+        this._emit();
+        this._render();
+        return;
+      }
+      case 'del':
+        e.stopPropagation();
+        ents.splice(i, 1);
+        this._open = new Set();
+        this._emit();
+        this._render();
+        return;
+      case 'add': {
+        const inp = this.shadowRoot.querySelector('#add-entity');
+        const id = inp && inp.value.trim();
+        if (!id) { if (inp) inp.focus(); return; }
+        ents.push({ entity: id });
+        this._open = new Set([ents.length - 1]);
+        this._emit();
+        this._render();
+        return;
+      }
+      case 'clear-color':
+        setPath(c, el.dataset.p, undefined);
+        this._emit();
+        this._render();
+        return;
+      case 'add-th': {
+        const th = (c.thresholds = c.thresholds || []);
+        const last = th[th.length - 1];
+        th.push({ value: last ? +last.value + 10 : 0, color: PALETTE[(th.length + 3) % PALETTE.length] });
+        this._emit();
+        this._render();
+        return;
+      }
+      case 'del-th':
+        c.thresholds.splice(i, 1);
+        this._emit();
+        this._render();
+        return;
+      default:
+    }
+  }
+
+  _updateEntityHeader(i) {
+    const row = this.shadowRoot.querySelector(`.ent[data-i="${i}"]`);
+    if (!row) return;
+    const ec = this._c.entities[i];
+    const st = this._hass && this._hass.states[ec.entity];
+    row.querySelector('.nm b').textContent = ec.name || (st && st.attributes.friendly_name) || ec.entity || 'New entity';
+    row.querySelector('.nm small').textContent = ec.entity || '';
+    row.querySelector('.dot').style.background = resolveColor(this, ec.color, PALETTE[i % PALETTE.length]);
+  }
+
+  /* ------------------------------ fields ------------------------------- */
+
+  _field(f) {
+    const v = this._val(f.p);
+    const rr = f.rr ? ' data-rr="1"' : '';
+    const cls = f.full ? 'f full' : 'f';
+    const help = f.h ? `<small>${esc(f.h)}</small>` : '';
+    switch (f.t) {
+      case 'bool':
+        return `<label class="sw${f.full ? ' full' : ''}"><input type="checkbox" data-p="${f.p}" data-t="bool"${rr}${v ? ' checked' : ''}><i></i>${esc(f.l)}</label>`;
+      case 'select':
+        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}>${
+          f.o.map(([ov, ol]) => `<option value="${esc(ov)}"${String(v == null ? '' : v) === String(ov) ? ' selected' : ''}>${esc(ol)}</option>`).join('')
+        }</select>${help}</label>`;
+      case 'number':
+        return `<label class="${cls}"><span>${esc(f.l)}</span><input type="number" data-p="${f.p}" data-t="number"${rr} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || 'auto')}"${f.step ? ` step="${f.step}"` : ' step="any"'}${f.min != null ? ` min="${f.min}"` : ''}${f.max != null ? ` max="${f.max}"` : ''}>${help}</label>`;
+      case 'color': {
+        const auto = v == null || v === '';
+        const shown = toHex(resolveColor(this, v, f.def || PALETTE[0]));
+        return `<label class="${cls}"><span>${esc(f.l)}</span><div class="color"><input type="color" data-p="${f.p}" data-t="color" value="${shown}"><span class="auto">${auto ? 'auto' : esc(v)}</span>${auto ? '' : `<button class="btn icon" data-act="clear-color" data-p="${f.p}" title="Reset to automatic">✕</button>`}</div>${help}</label>`;
+      }
+      case 'entity':
+        return `<label class="${cls}"><span>${esc(f.l)}</span><input type="text" list="ng-entities" data-p="${f.p}" data-t="text"${rr} value="${esc(v || '')}" placeholder="sensor.living_room_temperature" spellcheck="false" autocomplete="off">${help}</label>`;
+      case 'attr': {
+        const st = this._hass && f.entity && this._hass.states[f.entity];
+        const attrs = st ? Object.keys(st.attributes).filter((k) => toNumber(st.attributes[k]) != null) : [];
+        if (v && !attrs.includes(v)) attrs.unshift(v);
+        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"><option value="">State (default)</option>${
+          attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(a)}</option>`).join('')
+        }</select>${help}</label>`;
+      }
+      default:
+        return `<label class="${cls}"><span>${esc(f.l)}</span><input type="text" data-p="${f.p}" data-t="text"${rr} value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || '')}">${help}</label>`;
+    }
+  }
+
+  _fields(list) {
+    return `<div class="grid">${list.filter((f) => !f.if || f.if()).map((f) => this._field(f)).join('')}</div>`;
+  }
+
+  /* ------------------------------- tabs -------------------------------- */
+
+  _tabChart() {
+    const type = this._type();
+    const time = this._isTime();
+    const kindTimeish = time || type === 'heatmap';
+    const usesRange = type !== 'gauge' && !(['pie', 'donut'].includes(type) && !this._stats());
+    const hours = +this._val('hours_to_show');
+    const span = this._val('span');
+    const presets = [[1, '1h'], [6, '6h'], [12, '12h'], [24, '24h'], [48, '2d'], [168, '7d'], [720, '30d'], [2160, '90d'], [8760, '1y']];
+    let html = `<div class="types">${Object.keys(TYPE_LABELS).map((t) => `
+      <button class="tile${t === type ? ' on' : ''}" data-act="type" data-v="${t}"><svg viewBox="0 0 24 24">${ICONS[t]}</svg>${TYPE_LABELS[t]}</button>`).join('')}</div>`;
+    html += this._fields([
+      { p: 'title', l: 'Title', t: 'text', ph: 'Optional', full: true },
+    ]);
+    if (usesRange) {
+      html += '<div class="h">Time range</div>';
+      html += this._fields([
+        { p: 'span', l: 'Period', t: 'select', o: OPT.span, rr: true },
+        { p: 'hours_to_show', l: 'Hours to show', t: 'number', min: 0.1, if: () => span === 'rolling', rr: true },
+      ]);
+      if (span === 'rolling') {
+        html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
+      }
+    }
+    if (type !== 'gauge') {
+      html += '<div class="h">Data</div>';
+      html += this._fields([
+        { p: 'source', l: 'Data source', t: 'select', o: OPT.source, rr: true, h: this._stats() ? 'Hourly/daily aggregates kept forever — great for long periods and energy.' : (['pie', 'donut'].includes(type) ? 'Pie/donut with history shows the current states.' : 'Every recorded state change (recorder keeps ~10 days by default).') },
+        { p: 'period', l: this._stats() ? 'Statistics period' : 'Group bars by', t: 'select', o: OPT.period, if: () => type !== 'heatmap' && (this._stats() || this._hasBars()) },
+        { p: 'stat_type', l: 'Statistic', t: 'select', o: OPT.stat_type, if: () => this._stats(), h: 'Auto: "change" for meters (energy, water…), "mean" otherwise.' },
+        { p: 'aggregate', l: 'Aggregate function', t: 'select', o: OPT.aggregate, if: () => !this._stats() && (this._hasBars() || type === 'heatmap'), h: 'Auto: delta for counters, time-weighted mean otherwise.' },
+        { p: 'stacked', l: 'Stack bars', t: 'bool', if: () => this._hasBars() },
+      ]);
+    }
+    html += '<div class="h">Size</div>';
+    html += this._fields([
+      { p: 'height', l: 'Chart height (px)', t: 'number', min: 40, step: 10 },
+      { p: 'refresh_interval', l: 'Refetch interval (s)', t: 'number', min: 0, ph: 'auto', if: () => type !== 'gauge', h: 'Live states are added instantly; this reloads the full data.' },
+    ]);
+    if (!kindTimeish && type !== 'gauge' && !['pie', 'donut'].includes(type)) html += '';
+    return html;
+  }
+
+  _tabEntities() {
+    const ents = this._c.entities || [];
+    const type = this._type();
+    const time = this._isTime();
+    let html = '';
+    if (!ents.length) html += '<p class="hint">No entities yet. Add one below.</p>';
+    ents.forEach((ec, i) => {
+      const st = this._hass && this._hass.states[ec.entity];
+      const name = ec.name || (st && st.attributes.friendly_name) || ec.entity || 'New entity';
+      const color = resolveColor(this, ec.color, PALETTE[i % PALETTE.length]);
+      const open = this._open.has(i);
+      const P = (k) => `entities.${i}.${k}`;
+      const sType = ec.type || (type === 'bar' ? 'bar' : type === 'area' ? 'area' : 'line');
+      html += `<div class="ent" data-i="${i}">
+        <div class="ent-h" data-act="toggle" data-i="${i}">
+          <span class="dot" style="background:${esc(color)}"></span>
+          <div class="nm"><b>${esc(name)}</b><small>${esc(ec.entity || '')}${st ? ' · ' + esc(st.state) + ' ' + esc(st.attributes.unit_of_measurement || '') : ec.entity ? ' · not found' : ''}</small></div>
+          <button class="btn icon" data-act="up" data-i="${i}" title="Move up"${i === 0 ? ' disabled' : ''}>▲</button>
+          <button class="btn icon" data-act="down" data-i="${i}" title="Move down"${i === ents.length - 1 ? ' disabled' : ''}>▼</button>
+          <button class="btn icon" data-act="del" data-i="${i}" title="Remove">🗑</button>
+        </div>`;
+      if (open) {
+        html += '<div class="ent-b">';
+        html += this._fields([
+          { p: P('entity'), l: 'Entity / statistic id', t: 'entity', full: true, rr: true },
+          { p: P('name'), l: 'Name', t: 'text', ph: (st && st.attributes.friendly_name) || '' },
+          { p: P('color'), l: 'Color', t: 'color', def: PALETTE[i % PALETTE.length] },
+          { p: P('type'), l: 'Draw as', t: 'select', o: OPT.series_type, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
+          { p: P('axis'), l: 'Y axis', t: 'select', o: OPT.axis, if: () => ['line', 'area', 'bar'].includes(type) },
+          { p: P('attribute'), l: 'Attribute', t: 'attr', entity: ec.entity, if: () => !this._stats() },
+          { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' },
+          { p: P('aggregate'), l: 'Aggregate', t: 'select', o: [['', 'Same as chart']].concat(OPT.aggregate.slice(1)), if: () => !this._stats() && (sType === 'bar' || type === 'heatmap') },
+          { p: P('unit'), l: 'Unit', t: 'text', ph: (st && st.attributes.unit_of_measurement) || '' },
+          { p: P('decimals'), l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+          { p: P('multiply'), l: 'Multiply by', t: 'number', ph: '1' },
+          { p: P('offset'), l: 'Add offset', t: 'number', ph: '0' },
+          { p: P('curve'), l: 'Line curve', t: 'select', o: [['', 'Same as chart']].concat(OPT.curve), if: () => time && sType !== 'bar' },
+          { p: P('line_width'), l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5, ph: String(this._val('line_width')), if: () => time && sType !== 'bar' },
+          { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
+          { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
+          { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
+          { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
+          { p: P('show_points'), l: 'Show points', t: 'bool', if: () => time && sType !== 'bar' },
+          { p: P('invert'), l: 'Invert sign', t: 'bool' },
+          { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
+          { p: P('hidden'), l: 'Hidden', t: 'bool' },
+        ]);
+        html += '</div>';
+      }
+      html += '</div>';
+    });
+    html += `<div class="add"><input id="add-entity" list="ng-entities" placeholder="Add entity…" spellcheck="false" autocomplete="off"><button class="btn primary" data-act="add">Add</button></div>`;
+    if (type === 'heatmap') html += '<p class="hint">The heatmap uses the first visible entity.</p>';
+    return html;
+  }
+
+  _tabAxes() {
+    const type = this._type();
+    const time = ['line', 'area', 'bar', 'sparkline'].includes(type);
+    const hasRight = (this._c.entities || []).some((e) => e.axis === 'right');
+    let html = '';
+    if (time) {
+      html += '<div class="h">Left Y axis</div>';
+      html += this._fields([
+        { p: 'y_axis.min', l: 'Min', t: 'number' },
+        { p: 'y_axis.max', l: 'Max', t: 'number' },
+        { p: 'y_axis.unit', l: 'Unit on labels', t: 'text', ph: 'none' },
+        { p: 'y_axis.decimals', l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+      ]);
+      if (hasRight) {
+        html += '<div class="h">Right Y axis</div>';
+        html += this._fields([
+          { p: 'y_axis_right.min', l: 'Min', t: 'number' },
+          { p: 'y_axis_right.max', l: 'Max', t: 'number' },
+          { p: 'y_axis_right.unit', l: 'Unit on labels', t: 'text', ph: 'none' },
+          { p: 'y_axis_right.decimals', l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+        ]);
+      } else {
+        html += '<p class="hint">Tip: set an entity\'s "Y axis" to Right to get a second axis.</p>';
+      }
+    }
+    if (type === 'gauge') {
+      html += '<div class="h">Gauge</div>';
+      html += this._fields([
+        { p: 'gauge.min', l: 'Min', t: 'number' },
+        { p: 'gauge.max', l: 'Max', t: 'number' },
+        { p: 'gauge.thickness', l: 'Thickness (0.05–0.4)', t: 'number', min: 0.05, max: 0.4, step: 0.01, ph: '0.16' },
+        { p: 'gauge.needle', l: 'Needle', t: 'bool' },
+        { p: 'gauge.show_min_max', l: 'Show min/max labels', t: 'bool' },
+        { p: 'gauge.show_name', l: 'Show name', t: 'bool' },
+      ]);
+    }
+    if (type === 'heatmap') {
+      html += '<div class="h">Heatmap colors</div>';
+      html += this._fields([
+        { p: 'heatmap.scheme', l: 'Color scheme', t: 'select', o: OPT.scheme },
+        { p: 'heatmap.color_min', l: 'Low color (overrides scheme)', t: 'color', def: '#0b132b' },
+        { p: 'heatmap.color_mid', l: 'Mid color (optional)', t: 'color', def: '#7209b7' },
+        { p: 'heatmap.color_max', l: 'High color', t: 'color', def: '#f72585' },
+        { p: 'heatmap.min', l: 'Scale min', t: 'number' },
+        { p: 'heatmap.max', l: 'Scale max', t: 'number' },
+      ]);
+    }
+    if (type === 'donut') {
+      html += '<div class="h">Donut</div>';
+      html += this._fields([
+        { p: 'donut_width', l: 'Ring width (0.1–0.9)', t: 'number', min: 0.1, max: 0.9, step: 0.05, ph: '0.38' },
+        { p: 'donut_label', l: 'Center label', t: 'text', ph: 'Total' },
+      ]);
+    }
+    if (type !== 'pie' && type !== 'donut') {
+      html += '<div class="h">Thresholds</div>';
+      html += '<p class="hint">Values at or above a threshold use its color (gauge arcs, heatmap, and lines/bars when "color by threshold" is on).</p>';
+      (this._c.thresholds || []).forEach((th, i) => {
+        html += `<div class="th">
+          <input type="number" step="any" data-p="thresholds.${i}.value" data-t="number" value="${esc(th.value)}" placeholder="Value">
+          <input type="color" data-p="thresholds.${i}.color" data-t="color" value="${toHex(resolveColor(this, th.color, '#ef476f'))}">
+          <input type="text" data-p="thresholds.${i}.label" data-t="text" value="${esc(th.label || '')}" placeholder="Label (optional)">
+          <button class="btn icon" data-act="del-th" data-i="${i}" title="Remove">✕</button></div>`;
+      });
+      html += '<button class="btn" data-act="add-th">+ Add threshold</button>';
+      html += '<div style="height:10px"></div>';
+      html += this._fields([
+        { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge' },
+        { p: 'show.thresholds', l: 'Show threshold lines', t: 'bool', if: () => time },
+        { p: 'show.threshold_bands', l: 'Shade threshold bands', t: 'bool', if: () => time },
+        { p: 'fit_thresholds', l: 'Always fit thresholds in view', t: 'bool', if: () => time },
+        { p: 'gauge.show_segments', l: 'Show colored segments', t: 'bool', if: () => type === 'gauge' },
+      ]);
+    }
+    return html;
+  }
+
+  _tabStyle() {
+    const type = this._type();
+    const time = ['line', 'area', 'bar', 'sparkline'].includes(type);
+    let html = '';
+    if (time) {
+      html += '<div class="h">Lines & bars</div>';
+      html += this._fields([
+        { p: 'curve', l: 'Curve', t: 'select', o: OPT.curve },
+        { p: 'line_width', l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5 },
+        { p: 'fill_opacity', l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, ph: type === 'area' ? '0.3' : '0' },
+        { p: 'bar_width', l: 'Bar width (0–1)', t: 'number', min: 0.05, max: 1, step: 0.05, ph: '0.78', if: () => this._hasBars() },
+        { p: 'bar_radius', l: 'Bar corner radius', t: 'number', min: 0, max: 20, step: 1, ph: 'auto', if: () => this._hasBars() },
+      ]);
+    }
+    html += '<div class="h">Show</div>';
+    html += this._fields([
+      { p: 'show.header', l: 'Header', t: 'bool', rr: true },
+      { p: 'show.states', l: 'Current values', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
+      { p: 'show.legend', l: 'Legend', t: 'bool', if: () => !['gauge', 'sparkline'].includes(type), rr: true },
+      { p: 'show.legend_values', l: 'Min / avg / max in legend', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.tooltip', l: 'Tooltip on hover', t: 'bool', if: () => type !== 'gauge' },
+      { p: 'show.grid', l: 'Grid lines', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.x_axis', l: 'X axis labels', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.y_axis', l: 'Y axis labels', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.points', l: 'Data points', t: 'bool', if: () => time },
+      { p: 'show.min_max', l: 'Min / max markers', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.average', l: 'Average line', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.pie_labels', l: 'Percent labels', t: 'bool', if: () => type === 'pie' || type === 'donut' },
+      { p: 'show.glow', l: 'Neon glow', t: 'bool', if: () => time || type === 'gauge' },
+    ]);
+    html += '<div class="h">Behaviour & look</div>';
+    html += this._fields([
+      { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },
+      { p: 'decimals', l: 'Decimals (all values)', t: 'number', min: 0, max: 6, step: 1 },
+      { p: 'zoom', l: 'Drag to zoom (double-click resets)', t: 'bool', if: () => time },
+      { p: 'animate', l: 'Animations', t: 'bool' },
+      { p: 'transparent', l: 'Transparent card background', t: 'bool' },
+      { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },
+    ]);
+    return html;
+  }
+
+  _render() {
+    if (!this._config) return;
+    this._rendered = true;
+    const tabs = [['chart', 'Chart'], ['entities', `Entities (${(this._c.entities || []).length})`], ['axes', 'Axes & colors'], ['style', 'Appearance']];
+    const body = this._tab === 'entities' ? this._tabEntities()
+      : this._tab === 'axes' ? this._tabAxes()
+        : this._tab === 'style' ? this._tabStyle() : this._tabChart();
+    const states = this._hass ? Object.keys(this._hass.states).sort() : [];
+    const scrollY = this.shadowRoot.querySelector('.body') ? window.scrollY : null;
+    this.shadowRoot.innerHTML = `<style>${EDITOR_CSS}</style>
+      <div class="tabs">${tabs.map(([k, l]) => `<button class="tab${k === this._tab ? ' on' : ''}" data-act="tab" data-v="${k}">${l}</button>`).join('')}</div>
+      <div class="body">${body}</div>
+      <datalist id="ng-entities">${states.map((id) => `<option value="${esc(id)}">${esc(this._hass.states[id].attributes.friendly_name || '')}</option>`).join('')}</datalist>`;
+    if (scrollY != null) window.scrollTo(0, scrollY);
+  }
+}

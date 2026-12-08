@@ -1,0 +1,1167 @@
+/* ---------------------------------------------------------------------------
+ * engine.js — the canvas chart renderer. Written from scratch, no libraries.
+ *
+ * A model describes what to draw:
+ *   kind: 'time' | 'sparkline' | 'gauge' | 'pie' | 'heatmap'
+ *   theme: { text, sub, grid, bg, font }
+ *   locale, opt (normalized card config), series[], start, end, ...
+ * ------------------------------------------------------------------------- */
+
+class NGChart {
+  constructor(canvas) {
+    this.canvas = canvas;
+    this.ctx = canvas.getContext('2d');
+    this.w = 0;
+    this.h = 0;
+    this.model = null;
+    this.pointer = null; // {x, y} css px
+    this.drag = null; // {x0, x1}
+    this.zoom = null; // [t0, t1]
+    this.progress = 1;
+    this.onZoom = null;
+    this.onClickSeries = null;
+    this._raf = 0;
+    this._hit = null; // layout info from last draw for hit-testing
+
+    canvas.style.touchAction = 'pan-y';
+    canvas.addEventListener('pointermove', (e) => this._onMove(e));
+    canvas.addEventListener('pointerdown', (e) => this._onDown(e));
+    canvas.addEventListener('pointerup', (e) => this._onUp(e));
+    canvas.addEventListener('pointerleave', () => { if (!this.drag) { this.pointer = null; this.request(); } });
+    canvas.addEventListener('pointercancel', () => { this.drag = null; this.pointer = null; this.request(); });
+    canvas.addEventListener('dblclick', () => this.resetZoom());
+  }
+
+  setSize(w, h) {
+    w = Math.max(10, Math.floor(w));
+    h = Math.max(10, Math.floor(h));
+    const dpr = window.devicePixelRatio || 1;
+    if (w === this.w && h === this.h && this._dpr === dpr) return;
+    this.w = w;
+    this.h = h;
+    this._dpr = dpr;
+    this.canvas.width = Math.round(w * dpr);
+    this.canvas.height = Math.round(h * dpr);
+    this.canvas.style.width = w + 'px';
+    this.canvas.style.height = h + 'px';
+    this.request();
+  }
+
+  setModel(model, animate) {
+    this.model = model;
+    if (animate && model.opt.animate !== false) {
+      this.progress = 0;
+      this._animStart = performance.now();
+    }
+    this.request();
+  }
+
+  resetZoom() {
+    if (!this.zoom) return;
+    this.zoom = null;
+    if (this.onZoom) this.onZoom(null);
+    this.request();
+  }
+
+  request() {
+    if (this._raf) return;
+    this._raf = requestAnimationFrame(() => {
+      this._raf = 0;
+      this.draw();
+    });
+  }
+
+  destroy() {
+    if (this._raf) cancelAnimationFrame(this._raf);
+    this._raf = 0;
+  }
+
+  /* ------------------------------ events ------------------------------- */
+
+  _pos(e) {
+    const r = this.canvas.getBoundingClientRect();
+    return { x: e.clientX - r.left, y: e.clientY - r.top, touch: e.pointerType !== 'mouse' };
+  }
+
+  _onMove(e) {
+    this.pointer = this._pos(e);
+    if (this.drag) this.drag.x1 = this.pointer.x;
+    this.request();
+  }
+
+  _onDown(e) {
+    const p = this._pos(e);
+    this.pointer = p;
+    const h = this._hit;
+    if (!h) return;
+    if (h.kind === 'time' && !p.touch && e.button === 0 && this.model.opt.zoom !== false &&
+        p.x >= h.plot.l && p.x <= h.plot.r && p.y >= h.plot.t && p.y <= h.plot.b) {
+      this.drag = { x0: p.x, x1: p.x };
+      try { this.canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    }
+    this.request();
+  }
+
+  _onUp(e) {
+    const p = this._pos(e);
+    const h = this._hit;
+    if (this.drag && h && h.kind === 'time') {
+      const a = Math.min(this.drag.x0, this.drag.x1);
+      const b = Math.max(this.drag.x0, this.drag.x1);
+      this.drag = null;
+      if (b - a > 8) {
+        const t0 = h.tAt(clamp(a, h.plot.l, h.plot.r));
+        const t1 = h.tAt(clamp(b, h.plot.l, h.plot.r));
+        if (t1 - t0 > 1000) {
+          this.zoom = [t0, t1];
+          if (this.onZoom) this.onZoom(this.zoom);
+        }
+      } else if (h.hoverSeries && this.onClickSeries) {
+        this.onClickSeries(h.hoverSeries);
+      }
+    } else if (h && h.hoverSeries && this.onClickSeries && !p.touch) {
+      this.onClickSeries(h.hoverSeries);
+    }
+    this.request();
+  }
+
+  /* ------------------------------- draw -------------------------------- */
+
+  draw() {
+    const ctx = this.ctx;
+    const m = this.model;
+    const dpr = this._dpr || 1;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, this.w, this.h);
+    if (!m || !this.w || !this.h) return;
+
+    if (this.progress < 1) {
+      const dur = m.opt.animation_duration || 700;
+      this.progress = clamp((performance.now() - this._animStart) / dur, 0, 1);
+      if (this.progress < 1) this.request();
+    }
+    const p = easeOutCubic(this.progress);
+    this._hit = null;
+    ctx.font = `12px ${m.theme.font}`;
+    ctx.textBaseline = 'middle';
+    switch (m.kind) {
+      case 'gauge': this._drawGauges(ctx, m, p); break;
+      case 'pie': this._drawPie(ctx, m, p); break;
+      case 'heatmap': this._drawHeatmap(ctx, m, p); break;
+      case 'sparkline': this._drawTime(ctx, m, p, true); break;
+      default: this._drawTime(ctx, m, p, false);
+    }
+  }
+
+  _font(size, weight = 400) {
+    return `${weight} ${size}px ${this.model.theme.font}`;
+  }
+
+  /* ---------------------------- time chart ----------------------------- */
+
+  _drawTime(ctx, m, prog, spark) {
+    const o = m.opt;
+    const show = o.show;
+    const T = m.theme;
+    const W = this.w;
+    const H = this.h;
+    const x0 = this.zoom ? this.zoom[0] : m.start;
+    const x1 = this.zoom ? this.zoom[1] : m.end;
+    const vis = m.series.filter((s) => !s.hidden && s.points.length);
+    const bars = vis.filter((s) => s.type === 'bar');
+    const stacked = !!o.stacked;
+
+    /* --- y domains --- */
+    const axes = {
+      left: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis || {} },
+      right: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis_right || {} },
+    };
+    const stackAcc = { left: new Map(), right: new Map() };
+    for (const s of vis) {
+      const ax = axes[s.axis === 'right' ? 'right' : 'left'];
+      ax.used = true;
+      const pts = s.points;
+      const iStart = Math.max(0, binarySearch(pts, x0));
+      for (let i = iStart; i < pts.length; i++) {
+        const pt = pts[i];
+        if (pt[0] > x1 && !(s.type !== 'bar' && i > 0 && pts[i - 1][0] < x1)) break;
+        const v = pt[1];
+        if (v == null) continue;
+        if (s.type === 'bar' && stacked) {
+          const acc = stackAcc[s.axis === 'right' ? 'right' : 'left'];
+          const cur = acc.get(pt[0]) || [0, 0];
+          if (v >= 0) cur[0] += v; else cur[1] += v;
+          acc.set(pt[0], cur);
+          ax.min = Math.min(ax.min, cur[1]);
+          ax.max = Math.max(ax.max, cur[0]);
+        } else {
+          if (v < ax.min) ax.min = v;
+          if (v > ax.max) ax.max = v;
+        }
+      }
+      if (s.type === 'bar' || (s.type === 'area' && o.area_from_zero !== false && !isNum(ax.cfg.min))) {
+        ax.min = Math.min(ax.min, 0);
+        ax.max = Math.max(ax.max, 0);
+      }
+    }
+    if (show.thresholds && o.thresholds && o.thresholds.length && o.fit_thresholds) {
+      for (const th of o.thresholds) {
+        axes.left.min = Math.min(axes.left.min, th.value);
+        axes.left.max = Math.max(axes.left.max, th.value);
+      }
+    }
+    if (!axes.left.used && !axes.right.used) axes.left.used = true;
+
+    /* --- layout --- */
+    const fontPx = 11;
+    const showX = show.x_axis && !spark;
+    const showY = show.y_axis && !spark;
+    const top = spark ? Math.min(52, H * 0.45) : 10;
+    const bottom = showX ? 22 : spark ? 2 : 6;
+    const plotH = Math.max(10, H - top - bottom);
+    const tickCount = Math.max(2, Math.floor(plotH / 42));
+    for (const k of ['left', 'right']) {
+      const ax = axes[k];
+      if (!ax.used) continue;
+      let mn = ax.min;
+      let mx = ax.max;
+      if (!isFinite(mn)) { mn = 0; mx = 1; }
+      if (spark) {
+        const pad = (mx - mn) * 0.08 || 1;
+        ax.min = isNum(ax.cfg.min) ? ax.cfg.min : mn - (mn === 0 ? 0 : pad);
+        ax.max = isNum(ax.cfg.max) ? ax.cfg.max : mx + pad;
+        ax.ticks = [];
+        ax.step = 1;
+      } else {
+        const nt = niceTicks(mn, mx, tickCount, ax.cfg.min, ax.cfg.max);
+        Object.assign(ax, nt);
+      }
+      if (ax.max === ax.min) ax.max = ax.min + 1;
+      ctx.font = this._font(fontPx);
+      const unit = ax.cfg.unit ? ' ' + ax.cfg.unit : '';
+      ax.labels = ax.ticks.map((v) => fmtTick(v, ax.step, m.locale, ax.cfg.decimals) + unit);
+      ax.width = showY ? Math.ceil(Math.max(0, ...ax.labels.map((l) => ctx.measureText(l).width))) + 10 : 0;
+    }
+    const plot = {
+      l: axes.left.used && showY ? axes.left.width + 4 : spark ? 0 : 6,
+      r: W - (axes.right.used && showY ? axes.right.width + 4 : spark ? 0 : 6),
+      t: top,
+      b: top + plotH,
+    };
+    plot.w = Math.max(1, plot.r - plot.l);
+    plot.h = plot.b - plot.t;
+    const X = (t) => plot.l + ((t - x0) / (x1 - x0)) * plot.w;
+    const tAt = (x) => x0 + ((x - plot.l) / plot.w) * (x1 - x0);
+    const Y = (ax, v) => plot.b - ((v - ax.min) / (ax.max - ax.min)) * plot.h;
+    const axOf = (s) => axes[s.axis === 'right' ? 'right' : 'left'];
+
+    /* --- grid --- */
+    const gridAx = axes.left.used ? axes.left : axes.right;
+    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / 56)));
+    if (show.grid && !spark) {
+      ctx.strokeStyle = T.grid;
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      for (const v of gridAx.ticks) {
+        const y = Math.round(Y(gridAx, v)) + 0.5;
+        ctx.moveTo(plot.l, y);
+        ctx.lineTo(plot.r, y);
+      }
+      ctx.stroke();
+      if (o.grid_vertical !== false) {
+        ctx.save();
+        ctx.strokeStyle = rgba(T.grid, 0.5);
+        ctx.setLineDash([2, 4]);
+        ctx.beginPath();
+        for (const t of tt.ticks) {
+          const x = Math.round(X(t)) + 0.5;
+          ctx.moveTo(x, plot.t);
+          ctx.lineTo(x, plot.b);
+        }
+        ctx.stroke();
+        ctx.restore();
+      }
+    }
+
+    /* --- threshold bands --- */
+    const ths = (o.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
+    if (ths.length && show.threshold_bands && axes.left.used) {
+      const ax = axes.left;
+      for (let i = 0; i < ths.length; i++) {
+        const yA = clamp(Y(ax, ths[i].value), plot.t, plot.b);
+        const yB = i + 1 < ths.length ? clamp(Y(ax, ths[i + 1].value), plot.t, plot.b) : plot.t;
+        ctx.fillStyle = rgba(ths[i].color, 0.08);
+        ctx.fillRect(plot.l, yB, plot.w, yA - yB);
+      }
+    }
+
+    const thGradient = (ax, base, alphaTop, alphaBottom) => {
+      const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
+      const stops = [[0, base]];
+      for (const th of ths) {
+        const f = clamp((th.value - ax.min) / (ax.max - ax.min), 0, 1);
+        stops.push([f, th.color]);
+      }
+      let prev = base;
+      for (let i = 0; i < stops.length; i++) {
+        const [f, col] = stops[i];
+        if (i > 0) g.addColorStop(f, rgba(prev, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
+        g.addColorStop(f, rgba(col, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
+        prev = col;
+      }
+      g.addColorStop(1, rgba(prev, alphaBottom == null ? 1 : alphaTop));
+      return g;
+    };
+
+    /* --- clip for animation --- */
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(plot.l - 2, plot.t - 6, (plot.w + 4) * (bars.length && bars.length === vis.length ? 1 : prog), plot.h + 12);
+    ctx.clip();
+
+    /* --- bars --- */
+    const hoverT = this.pointer && this.pointer.x >= plot.l && this.pointer.x <= plot.r ? tAt(this.pointer.x) : null;
+    let hoverBucket = null;
+    if (bars.length) {
+      const nGroups = stacked ? 1 : bars.length;
+      const acc = new Map();
+      bars.forEach((s, gi) => {
+        const ax = axOf(s);
+        const base = Y(ax, clamp(0, ax.min, ax.max));
+        for (const pt of s.points) {
+          const [ts, v] = pt;
+          const te = pt[2] || ts + (m.bucketMs || HOUR);
+          if (te < x0 || ts > x1 || v == null) continue;
+          const px0 = X(ts);
+          const px1 = X(te);
+          const slot = px1 - px0;
+          const inner = slot * (o.bar_width != null ? clamp(o.bar_width, 0.05, 1) : 0.78);
+          const bw = Math.max(1, inner / nGroups - (nGroups > 1 && inner / nGroups > 4 ? 1 : 0));
+          const bx = px0 + (slot - inner) / 2 + (stacked ? 0 : gi * (inner / nGroups));
+          let yFrom = base;
+          let yTo;
+          const vv = v * prog;
+          if (stacked) {
+            const key = s.axis + ':' + ts;
+            const cur = acc.get(key) || [0, 0];
+            const from = v >= 0 ? cur[0] : cur[1];
+            yFrom = Y(ax, from);
+            yTo = Y(ax, from + vv);
+            if (v >= 0) cur[0] += vv; else cur[1] += vv;
+            acc.set(key, cur);
+          } else {
+            yTo = Y(ax, vv);
+          }
+          const hovered = hoverT != null && hoverT >= ts && hoverT < te;
+          if (hovered) hoverBucket = [ts, te];
+          let col = s.color;
+          if (o.color_by_threshold && ths.length && ax === axes.left) col = thresholdColor(ths, v, s.color);
+          const yTop = Math.min(yFrom, yTo);
+          const hgt = Math.abs(yTo - yFrom);
+          const g = ctx.createLinearGradient(0, yTop, 0, yTop + Math.max(1, hgt));
+          const a = hoverT != null && !hovered ? 0.55 : 0.95;
+          g.addColorStop(0, rgba(col, a));
+          g.addColorStop(1, rgba(col, a * (o.bar_gradient === false ? 1 : 0.6)));
+          ctx.fillStyle = g;
+          const r = o.bar_radius != null ? +o.bar_radius : Math.min(4, bw / 3);
+          roundRect(ctx, bx, yTop, bw, hgt, v >= 0 ? [r, r, 0, 0] : [0, 0, r, r]);
+          ctx.fill();
+        }
+      });
+    }
+
+    /* --- lines / areas --- */
+    const lineSeries = vis.filter((s) => s.type !== 'bar');
+    for (const s of lineSeries) {
+      const ax = axOf(s);
+      const segs = this._segments(s, X, (v) => Y(ax, v), x0, x1, plot);
+      const curve = s.curve || 'smooth';
+      const lw = s.lineWidth != null ? +s.lineWidth : 2;
+      const useTh = o.color_by_threshold && ths.length && ax === axes.left;
+      if (s.type === 'area' || s.fillOpacity > 0) {
+        const fo = s.fillOpacity != null ? +s.fillOpacity : 0.3;
+        const baseY = Y(ax, clamp(0, ax.min, ax.max));
+        let fill;
+        if (useTh) fill = thGradient(ax, s.color, fo, fo * 0.1);
+        else {
+          fill = ctx.createLinearGradient(0, plot.t, 0, plot.b);
+          fill.addColorStop(0, rgba(s.color, fo));
+          fill.addColorStop(1, rgba(s.color, o.area_gradient === false ? fo : fo * 0.05));
+        }
+        ctx.fillStyle = fill;
+        for (const seg of segs) {
+          if (seg.length < 2) continue;
+          ctx.beginPath();
+          tracePath(ctx, seg, curve, true);
+          ctx.lineTo(seg[seg.length - 1][0], baseY);
+          ctx.lineTo(seg[0][0], baseY);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      if (lw > 0) {
+        ctx.save();
+        ctx.lineWidth = lw;
+        ctx.lineJoin = 'round';
+        ctx.lineCap = 'round';
+        ctx.strokeStyle = useTh ? thGradient(ax, s.color) : s.color;
+        if (s.dash) ctx.setLineDash(String(s.dash).split(/[ ,]+/).map(Number));
+        if (show.glow) { ctx.shadowColor = rgba(s.color, 0.8); ctx.shadowBlur = 10; }
+        for (const seg of segs) {
+          ctx.beginPath();
+          if (seg.length === 1) {
+            ctx.arc(seg[0][0], seg[0][1], lw, 0, Math.PI * 2);
+            ctx.fillStyle = s.color;
+            ctx.fill();
+            continue;
+          }
+          tracePath(ctx, seg, curve, true);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+      if (s.showPoints || (show.points && s.showPoints !== false)) {
+        ctx.fillStyle = T.bg;
+        ctx.strokeStyle = s.color;
+        ctx.lineWidth = Math.max(1.5, lw * 0.75);
+        for (const seg of segs) {
+          if (seg.length > plot.w / 4) continue;
+          for (const [px, py, real] of seg) {
+            if (!real) continue;
+            ctx.beginPath();
+            ctx.arc(px, py, Math.max(2.5, lw * 1.2), 0, Math.PI * 2);
+            ctx.fill();
+            ctx.stroke();
+          }
+        }
+      }
+    }
+    ctx.restore();
+
+    /* --- threshold lines --- */
+    if (ths.length && show.thresholds && axes.left.used && !spark) {
+      ctx.save();
+      ctx.setLineDash([5, 4]);
+      ctx.lineWidth = 1;
+      ctx.font = this._font(10, 600);
+      for (const th of ths) {
+        if (th.value < axes.left.min || th.value > axes.left.max) continue;
+        const y = Math.round(Y(axes.left, th.value)) + 0.5;
+        ctx.strokeStyle = rgba(th.color, 0.85);
+        ctx.beginPath();
+        ctx.moveTo(plot.l, y);
+        ctx.lineTo(plot.r, y);
+        ctx.stroke();
+        if (th.label) {
+          ctx.fillStyle = th.color;
+          ctx.textAlign = 'right';
+          ctx.textBaseline = 'bottom';
+          ctx.fillText(th.label, plot.r - 4, y - 2);
+        }
+      }
+      ctx.restore();
+    }
+
+    /* --- min / max / average annotations --- */
+    if ((show.min_max || show.average) && prog >= 1 && !spark) {
+      ctx.font = this._font(10, 600);
+      for (const s of lineSeries.concat(bars)) {
+        const ax = axOf(s);
+        let mn = null;
+        let mx = null;
+        let sum = 0;
+        let n = 0;
+        for (const pt of s.points) {
+          if (pt[0] < x0 || pt[0] > x1 || pt[1] == null) continue;
+          if (!mn || pt[1] < mn[1]) mn = pt;
+          if (!mx || pt[1] > mx[1]) mx = pt;
+          sum += pt[1];
+          n++;
+        }
+        if (!n) continue;
+        const unit = s.unit ? ' ' + s.unit : '';
+        if (show.average) {
+          const avg = sum / n;
+          const y = Math.round(Y(ax, avg)) + 0.5;
+          ctx.save();
+          ctx.strokeStyle = rgba(s.color, 0.7);
+          ctx.setLineDash([2, 3]);
+          ctx.beginPath();
+          ctx.moveTo(plot.l, y);
+          ctx.lineTo(plot.r, y);
+          ctx.stroke();
+          ctx.restore();
+          this._badge(ctx, plot.l + 4, y, 'ø ' + fmtNum(avg, s.decimals, m.locale) + unit, s.color, 'left', plot);
+        }
+        if (show.min_max) {
+          for (const [pt, up] of [[mx, true], [mn, false]]) {
+            const bx = s.type === 'bar' ? (X(pt[0]) + X(pt[2] || pt[0])) / 2 : X(pt[0]);
+            const by = Y(ax, pt[1]);
+            ctx.fillStyle = s.color;
+            ctx.beginPath();
+            ctx.arc(bx, by, 3, 0, Math.PI * 2);
+            ctx.fill();
+            this._badge(ctx, bx, by + (up ? -11 : 11), fmtNum(pt[1], s.decimals, m.locale) + unit, s.color, 'center', plot);
+          }
+        }
+      }
+    }
+
+    /* --- axes labels --- */
+    ctx.font = this._font(fontPx);
+    ctx.fillStyle = T.sub;
+    if (showY) {
+      ctx.textBaseline = 'middle';
+      if (axes.left.used) {
+        ctx.textAlign = 'right';
+        axes.left.ticks.forEach((v, i) => {
+          const y = Y(axes.left, v);
+          if (y < 4 || y > H - 4) return;
+          ctx.fillText(axes.left.labels[i], plot.l - 6, y);
+        });
+      }
+      if (axes.right.used) {
+        ctx.textAlign = 'left';
+        axes.right.ticks.forEach((v, i) => {
+          const y = Y(axes.right, v);
+          if (y < 4 || y > H - 4) return;
+          ctx.fillText(axes.right.labels[i], plot.r + 6, y);
+        });
+      }
+    }
+    if (showX) {
+      ctx.textBaseline = 'top';
+      ctx.textAlign = 'center';
+      let lastR = -Infinity;
+      for (const t of tt.ticks) {
+        const x = X(t);
+        const label = fmtTimeTick(t, tt.unit, m.locale);
+        const w = ctx.measureText(label).width;
+        if (x - w / 2 < lastR + 6 || x - w / 2 < 0 || x + w / 2 > W) continue;
+        ctx.fillText(label, x, plot.b + 6);
+        lastR = x + w / 2;
+      }
+    }
+
+    /* --- sparkline header value --- */
+    if (spark && vis.length) {
+      const s = vis[0];
+      const last = s.current != null ? s.current : lastValue(s.points);
+      ctx.textBaseline = 'alphabetic';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = T.text;
+      const big = clamp(top * 0.62, 16, 34);
+      ctx.font = this._font(big, 600);
+      const txt = fmtNum(last, s.decimals, m.locale);
+      ctx.fillText(txt, 4, big * 0.95);
+      const tw = ctx.measureText(txt).width;
+      ctx.font = this._font(Math.max(11, big * 0.45));
+      ctx.fillStyle = T.sub;
+      if (s.unit) ctx.fillText(s.unit, 8 + tw, big * 0.95);
+      if (vis.length > 1) {
+        ctx.textAlign = 'right';
+        ctx.font = this._font(11);
+        let xx = W - 4;
+        for (let i = vis.length - 1; i >= 1; i--) {
+          const ss = vis[i];
+          const lbl = fmtNum(ss.current != null ? ss.current : lastValue(ss.points), ss.decimals, m.locale) + (ss.unit ? ' ' + ss.unit : '');
+          ctx.fillStyle = ss.color;
+          ctx.fillText(lbl, xx, 14);
+          xx -= ctx.measureText(lbl).width + 12;
+        }
+      }
+    }
+
+    /* --- hover --- */
+    const hit = { kind: 'time', plot, tAt, hoverSeries: null };
+    this._hit = hit;
+    if (this.drag) {
+      const a = clamp(Math.min(this.drag.x0, this.drag.x1), plot.l, plot.r);
+      const b = clamp(Math.max(this.drag.x0, this.drag.x1), plot.l, plot.r);
+      ctx.fillStyle = rgba(T.text, 0.08);
+      ctx.fillRect(a, plot.t, b - a, plot.h);
+      ctx.strokeStyle = rgba(T.text, 0.35);
+      ctx.strokeRect(a + 0.5, plot.t + 0.5, b - a, plot.h);
+      return;
+    }
+    if (hoverT == null || show.tooltip === false || prog < 1 || !this.pointer || this.pointer.y < 0 || this.pointer.y > H) return;
+
+    const items = [];
+    let hx = this.pointer.x;
+    let headerT = hoverT;
+    let headerUnit = 'time';
+    if (hoverBucket) {
+      hx = (X(hoverBucket[0]) + X(hoverBucket[1])) / 2;
+      headerT = hoverBucket[0];
+      headerUnit = m.bucketUnit || 'time';
+    }
+    for (const s of vis) {
+      let pt = null;
+      if (s.type === 'bar') {
+        if (!hoverBucket) continue;
+        pt = s.points.find((p) => p[0] === hoverBucket[0]);
+        if (!pt) continue;
+      } else {
+        const i = binarySearch(s.points, hoverBucket ? hoverBucket[0] + (hoverBucket[1] - hoverBucket[0]) / 2 : hoverT);
+        if (s.curve === 'step' || hoverBucket) pt = s.points[i];
+        else {
+          const a = s.points[i];
+          const b = s.points[i + 1];
+          pt = !a ? b : !b ? a : hoverT - a[0] < b[0] - hoverT ? a : b;
+        }
+        if (!pt || pt[0] > x1) continue;
+      }
+      if (!pt || pt[1] == null) continue;
+      items.push({ s, pt });
+    }
+    if (!items.length) return;
+    ctx.save();
+    ctx.strokeStyle = rgba(T.text, 0.3);
+    ctx.lineWidth = 1;
+    ctx.setLineDash([3, 3]);
+    ctx.beginPath();
+    ctx.moveTo(Math.round(hx) + 0.5, plot.t);
+    ctx.lineTo(Math.round(hx) + 0.5, plot.b);
+    ctx.stroke();
+    ctx.restore();
+    let nearest = null;
+    for (const it of items) {
+      if (it.s.type === 'bar') continue;
+      const ax = axOf(it.s);
+      const px = it.s.curve === 'step' || hoverBucket ? hx : X(it.pt[0]);
+      const py = Y(ax, it.pt[1]);
+      if (py < plot.t - 2 || py > plot.b + 2) continue;
+      ctx.beginPath();
+      ctx.arc(px, py, 4.5, 0, Math.PI * 2);
+      ctx.fillStyle = T.bg;
+      ctx.fill();
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = it.s.color;
+      ctx.stroke();
+      const d = Math.abs(py - this.pointer.y);
+      if (!nearest || d < nearest.d) nearest = { d, s: it.s };
+    }
+    hit.hoverSeries = nearest && nearest.d < 24 ? nearest.s : null;
+    if (!hoverBucket && items.length === 1) headerT = items[0].pt[0];
+    const rows = items.map((it) => ({
+      color: it.s.color,
+      label: it.s.name,
+      value: fmtNum(it.pt[1], it.s.decimals, m.locale) + (it.s.unit ? ' ' + it.s.unit : ''),
+    }));
+    if (stacked && bars.length > 1 && hoverBucket) {
+      const tot = items.filter((i) => i.s.type === 'bar').reduce((a, i) => a + i.pt[1], 0);
+      rows.push({ label: 'Total', value: fmtNum(tot, items[0].s.decimals, m.locale) + (bars[0].unit ? ' ' + bars[0].unit : ''), bold: true });
+    }
+    this._tooltip(ctx, hx, this.pointer.y, fmtDateTime(headerT, m.locale, headerUnit), rows);
+  }
+
+  /** Turn series points into pixel segments split at gaps, with min/max decimation. */
+  _segments(s, X, Y, x0, x1, plot) {
+    const pts = s.points;
+    const segs = [];
+    let seg = [];
+    let i = Math.max(0, binarySearch(pts, x0));
+    const step = s.curve === 'step';
+    const decimate = pts.length > plot.w * 2;
+    let bucketX = null;
+    let bMin = null;
+    let bMax = null;
+    let bFirst = null;
+    let bLast = null;
+    const flush = () => {
+      if (bucketX == null) return;
+      const list = [bFirst];
+      const mid = bMin[2] < bMax[2] ? [bMin, bMax] : [bMax, bMin];
+      for (const p of mid) if (p !== list[list.length - 1]) list.push(p);
+      if (bLast !== list[list.length - 1]) list.push(bLast);
+      for (const p of list) seg.push([p[0], p[1], true]);
+      bucketX = null;
+    };
+    for (; i < pts.length; i++) {
+      const [t, v] = pts[i];
+      if (v == null) {
+        flush();
+        if (seg.length) segs.push(seg);
+        seg = [];
+        if (t > x1) break;
+        continue;
+      }
+      const x = X(t);
+      const y = Y(v);
+      if (decimate) {
+        const bx = Math.round(x);
+        if (bx !== bucketX) {
+          flush();
+          bucketX = bx;
+          bMin = bMax = bFirst = bLast = [x, y, i];
+        } else {
+          const p = [x, y, i];
+          if (y < bMin[1]) bMin = p;
+          if (y > bMax[1]) bMax = p;
+          bLast = p;
+        }
+      } else {
+        if (step && seg.length) {
+          seg.push([x, seg[seg.length - 1][1], false]);
+        }
+        seg.push([x, y, true]);
+      }
+      if (t > x1) break;
+    }
+    flush();
+    if (seg.length) segs.push(seg);
+    if (step && decimate) {
+      // add horizontal steps after decimation
+      return segs.map((sg) => {
+        const out = [];
+        for (const p of sg) {
+          if (out.length) out.push([p[0], out[out.length - 1][1], false]);
+          out.push(p);
+        }
+        return out;
+      });
+    }
+    return segs;
+  }
+
+  _badge(ctx, x, y, text, color, align, plot) {
+    ctx.font = this._font(10, 600);
+    const w = ctx.measureText(text).width + 8;
+    let bx = align === 'center' ? x - w / 2 : x;
+    bx = clamp(bx, plot.l, plot.r - w);
+    const by = clamp(y - 8, plot.t - 4, plot.b - 12);
+    ctx.fillStyle = rgba(this.model.theme.bg, 0.85);
+    roundRect(ctx, bx, by, w, 16, 4);
+    ctx.fill();
+    ctx.fillStyle = color;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.fillText(text, bx + 4, by + 8.5);
+  }
+
+  _tooltip(ctx, x, y, title, rows) {
+    const T = this.model.theme;
+    ctx.save();
+    ctx.font = this._font(11);
+    let w = ctx.measureText(title).width;
+    ctx.font = this._font(12);
+    for (const r of rows) {
+      ctx.font = this._font(12, r.bold ? 700 : 400);
+      const lw = r.label ? ctx.measureText(r.label).width : 0;
+      ctx.font = this._font(12, 700);
+      const vw = ctx.measureText(r.value).width;
+      w = Math.max(w, (r.color ? 16 : 0) + lw + 16 + vw);
+    }
+    w += 20;
+    const lh = 19;
+    const h = 28 + rows.length * lh;
+    let bx = x + 14;
+    if (bx + w > this.w - 4) bx = x - 14 - w;
+    bx = clamp(bx, 4, Math.max(4, this.w - w - 4));
+    const by = clamp(y - h / 2, 4, Math.max(4, this.h - h - 4));
+    ctx.shadowColor = 'rgba(0,0,0,0.25)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetY = 3;
+    ctx.fillStyle = T.tooltipBg;
+    roundRect(ctx, bx, by, w, h, 8);
+    ctx.fill();
+    ctx.shadowColor = 'transparent';
+    ctx.strokeStyle = rgba(T.text, 0.12);
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.textBaseline = 'middle';
+    ctx.textAlign = 'left';
+    ctx.font = this._font(11);
+    ctx.fillStyle = T.sub;
+    ctx.fillText(title, bx + 10, by + 14);
+    rows.forEach((r, i) => {
+      const ry = by + 14 + lh * (i + 1);
+      let tx = bx + 10;
+      if (r.color) {
+        ctx.fillStyle = r.color;
+        roundRect(ctx, tx, ry - 5, 10, 10, 3);
+        ctx.fill();
+        tx += 16;
+      }
+      ctx.font = this._font(12, r.bold ? 700 : 400);
+      ctx.fillStyle = T.text;
+      if (r.label) ctx.fillText(r.label, tx, ry);
+      ctx.font = this._font(12, 700);
+      ctx.textAlign = 'right';
+      ctx.fillText(r.value, bx + w - 10, ry);
+      ctx.textAlign = 'left';
+    });
+    ctx.restore();
+  }
+
+  /* ------------------------------- gauge ------------------------------- */
+
+  _drawGauges(ctx, m, prog) {
+    const vis = m.series.filter((s) => !s.hidden);
+    const n = vis.length;
+    if (!n) return;
+    const g = m.opt.gauge || {};
+    const W = this.w;
+    const H = this.h;
+    let cols = n;
+    while (cols > 1 && W / cols < 120) cols--;
+    const rows = Math.ceil(n / cols);
+    const cw = W / cols;
+    const ch = H / rows;
+    const T = m.theme;
+    const ths = (m.opt.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
+    const a0 = Math.PI * 0.75;
+    const a1 = Math.PI * 2.25;
+    this._hit = { kind: 'gauge', hoverSeries: null };
+
+    vis.forEach((s, i) => {
+      const cx = (i % cols) * cw + cw / 2;
+      const cyCell = Math.floor(i / cols) * ch;
+      const R = Math.max(10, Math.min(cw / 2 - 8, (ch - 14) / 1.75));
+      const cy = cyCell + 8 + R;
+      const th = Math.max(4, R * (g.thickness != null ? g.thickness : 0.16));
+      const min = isNum(s.min) ? s.min : isNum(g.min) ? g.min : 0;
+      const max = isNum(s.max) ? s.max : isNum(g.max) ? g.max : 100;
+      const v = s.value;
+      const f = isNum(v) ? clamp((v - min) / (max - min || 1), 0, 1) * prog : 0;
+      const ang = a0 + (a1 - a0) * f;
+
+      ctx.lineCap = g.rounded === false ? 'butt' : 'round';
+      ctx.lineWidth = th;
+      // track
+      if (ths.length && g.show_segments !== false) {
+        for (let k = 0; k < ths.length; k++) {
+          const fa = clamp((ths[k].value - min) / (max - min || 1), 0, 1);
+          const fb = k + 1 < ths.length ? clamp((ths[k + 1].value - min) / (max - min || 1), 0, 1) : 1;
+          if (k === 0 && fa > 0) {
+            ctx.strokeStyle = rgba(T.grid, 1);
+            ctx.beginPath();
+            ctx.arc(cx, cy, R, a0, a0 + (a1 - a0) * fa);
+            ctx.stroke();
+          }
+          ctx.strokeStyle = rgba(ths[k].color, 0.3);
+          ctx.beginPath();
+          ctx.arc(cx, cy, R, a0 + (a1 - a0) * fa, a0 + (a1 - a0) * fb);
+          ctx.stroke();
+        }
+      } else {
+        ctx.strokeStyle = T.grid;
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, a0, a1);
+        ctx.stroke();
+      }
+      // value arc
+      const col = thresholdColor(ths, v, s.color);
+      if (isNum(v) && f > 0) {
+        const gr = ctx.createLinearGradient(cx - R, cy, cx + R, cy);
+        gr.addColorStop(0, rgba(col, 0.75));
+        gr.addColorStop(1, col);
+        ctx.strokeStyle = g.gradient === false ? col : gr;
+        if (m.opt.show.glow) { ctx.shadowColor = rgba(col, 0.7); ctx.shadowBlur = 12; }
+        ctx.beginPath();
+        ctx.arc(cx, cy, R, a0, Math.max(a0 + 0.001, ang));
+        ctx.stroke();
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+      }
+      // needle
+      if (g.needle) {
+        const nl = R - th * 0.2;
+        ctx.save();
+        ctx.translate(cx, cy);
+        ctx.rotate(ang);
+        ctx.fillStyle = T.text;
+        ctx.beginPath();
+        ctx.moveTo(nl, 0);
+        ctx.lineTo(0, -Math.max(2.5, th * 0.25));
+        ctx.lineTo(-th * 0.6, 0);
+        ctx.lineTo(0, Math.max(2.5, th * 0.25));
+        ctx.closePath();
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(0, 0, Math.max(4, th * 0.4), 0, Math.PI * 2);
+        ctx.fillStyle = col;
+        ctx.fill();
+        ctx.restore();
+      }
+      // text
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const vs = clamp(R * 0.38, 12, 44);
+      const valueY = g.needle ? cy + R * 0.42 : cy;
+      const shown = isNum(v) ? min + (v - min) * prog : v;
+      ctx.font = this._font(vs, 600);
+      ctx.fillStyle = T.text;
+      const txt = isNum(v) ? fmtNum(shown, s.decimals, m.locale) : (s.rawState || '–');
+      ctx.fillText(txt, cx, valueY);
+      if (s.unit) {
+        ctx.font = this._font(Math.max(10, vs * 0.38));
+        ctx.fillStyle = T.sub;
+        ctx.fillText(s.unit, cx, valueY + vs * 0.7);
+      }
+      ctx.font = this._font(10);
+      ctx.fillStyle = T.sub;
+      const ex = R * Math.cos(a0);
+      const ey = R * Math.sin(a0) + th + 4;
+      if (g.show_min_max !== false) {
+        ctx.fillText(fmtNum(min, null, m.locale), cx + ex, cy + ey);
+        ctx.fillText(fmtNum(max, null, m.locale), cx - ex, cy + ey);
+      }
+      if (s.name && g.show_name !== false) {
+        ctx.font = this._font(clamp(R * 0.17, 11, 15), 500);
+        ctx.fillStyle = T.text;
+        ctx.fillText(ellipsis(ctx, s.name, cw - 16), cx, Math.min(cyCell + ch - 9, cy + R * 0.78 + 4));
+      }
+      if (this.pointer && Math.hypot(this.pointer.x - cx, this.pointer.y - cy) < R + th) this._hit.hoverSeries = s;
+    });
+  }
+
+  /* -------------------------------- pie -------------------------------- */
+
+  _drawPie(ctx, m, prog) {
+    const vis = m.series.filter((s) => !s.hidden && isNum(s.value) && s.value > 0);
+    const T = m.theme;
+    const W = this.w;
+    const H = this.h;
+    const total = vis.reduce((a, s) => a + s.value, 0);
+    const cx = W / 2;
+    const cy = H / 2;
+    const R = Math.max(10, Math.min(W, H) / 2 - 10);
+    const donut = m.donut;
+    const inner = donut ? R * clamp(m.opt.donut_width != null ? 1 - m.opt.donut_width : 0.62, 0, 0.95) : 0;
+    this._hit = { kind: 'pie', hoverSeries: null };
+    if (!total) {
+      ctx.strokeStyle = T.grid;
+      ctx.lineWidth = donut ? R - inner : 2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, donut ? (R + inner) / 2 : R, 0, Math.PI * 2);
+      ctx.stroke();
+      return;
+    }
+    let hover = null;
+    if (this.pointer) {
+      const dx = this.pointer.x - cx;
+      const dy = this.pointer.y - cy;
+      const dist = Math.hypot(dx, dy);
+      if (dist <= R + 6 && dist >= inner) {
+        let a = Math.atan2(dy, dx) + Math.PI / 2;
+        if (a < 0) a += Math.PI * 2;
+        let acc = 0;
+        for (const s of vis) {
+          const sw = (s.value / total) * Math.PI * 2;
+          if (a >= acc && a < acc + sw) { hover = s; break; }
+          acc += sw;
+        }
+      }
+    }
+    this._hit.hoverSeries = hover;
+    let a = -Math.PI / 2;
+    const full = Math.PI * 2 * prog;
+    const gap = vis.length > 1 ? Math.min(0.03, 1 / R) : 0;
+    for (const s of vis) {
+      const sw = (s.value / total) * full;
+      const mid = a + sw / 2;
+      const off = s === hover ? 6 : 0;
+      const ox = Math.cos(mid) * off;
+      const oy = Math.sin(mid) * off;
+      ctx.beginPath();
+      const g0 = a + (sw > gap * 2 ? gap : 0);
+      const g1 = a + sw - (sw > gap * 2 ? gap : 0);
+      ctx.arc(cx + ox, cy + oy, R, g0, g1);
+      if (inner > 0) ctx.arc(cx + ox, cy + oy, inner, g1, g0, true);
+      else ctx.lineTo(cx + ox, cy + oy);
+      ctx.closePath();
+      ctx.fillStyle = hover && s !== hover ? rgba(s.color, 0.55) : s.color;
+      ctx.fill();
+      if (m.opt.show.pie_labels !== false && prog >= 1 && sw > 0.32) {
+        const pct = (s.value / total) * 100;
+        const rr = inner > 0 ? (R + inner) / 2 : R * 0.62;
+        ctx.font = this._font(clamp((R - inner) * 0.22, 10, 14), 700);
+        ctx.fillStyle = '#fff';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.shadowColor = 'rgba(0,0,0,0.45)';
+        ctx.shadowBlur = 3;
+        ctx.fillText(fmtNum(pct, pct < 10 ? 1 : 0, m.locale) + '%', cx + ox + Math.cos(mid) * rr, cy + oy + Math.sin(mid) * rr);
+        ctx.shadowBlur = 0;
+        ctx.shadowColor = 'transparent';
+      }
+      a += sw;
+    }
+    if (donut && inner > 24) {
+      const s = hover;
+      const units = new Set(vis.map((x) => x.unit || ''));
+      const unit = s ? s.unit : units.size === 1 ? [...units][0] : '';
+      const val = s ? s.value : total;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      const fs = clamp(inner * 0.36, 12, 34);
+      ctx.font = this._font(fs, 600);
+      ctx.fillStyle = T.text;
+      ctx.fillText(fmtNum(val, s ? s.decimals : vis[0].decimals, m.locale), cx, cy - fs * 0.15);
+      ctx.font = this._font(Math.max(10, fs * 0.38));
+      ctx.fillStyle = T.sub;
+      const sub = s ? s.name : (m.opt.donut_label || 'Total');
+      ctx.fillText(ellipsis(ctx, (unit ? unit + ' · ' : '') + sub, inner * 1.7), cx, cy + fs * 0.62);
+    } else if (hover && this.pointer) {
+      this._tooltip(ctx, this.pointer.x, this.pointer.y, hover.name, [{
+        color: hover.color,
+        label: fmtNum((hover.value / total) * 100, 1, m.locale) + '%',
+        value: fmtNum(hover.value, hover.decimals, m.locale) + (hover.unit ? ' ' + hover.unit : ''),
+      }]);
+    }
+  }
+
+  /* ------------------------------ heatmap ------------------------------ */
+
+  _drawHeatmap(ctx, m, prog) {
+    const T = m.theme;
+    const hm = m.heatmap;
+    const W = this.w;
+    const H = this.h;
+    this._hit = { kind: 'heatmap', hoverSeries: null };
+    if (!hm || !hm.days.length) return;
+    const nDays = hm.days.length;
+    const rowsN = hm.rows;
+    const left = 30;
+    const bottom = 20;
+    const top = 4;
+    const plot = { l: left, t: top, r: W - 4, b: H - bottom };
+    const cw = (plot.r - plot.l) / nDays;
+    const rh = (plot.b - plot.t) / rowsN;
+    const gap = cw > 6 && rh > 6 ? 1.5 : 0;
+    const colors = hm.colors;
+    const ths = (m.opt.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
+    const useTh = m.opt.color_by_threshold && ths.length;
+    const span = hm.max - hm.min || 1;
+    let hover = null;
+    if (this.pointer) {
+      const ci = Math.floor((this.pointer.x - plot.l) / cw);
+      const ri = Math.floor((this.pointer.y - plot.t) / rh);
+      if (ci >= 0 && ci < nDays && ri >= 0 && ri < rowsN) hover = [ci, ri];
+    }
+    for (let d = 0; d < nDays; d++) {
+      for (let r = 0; r < rowsN; r++) {
+        const v = hm.cells[d][r];
+        const x = plot.l + d * cw;
+        const y = plot.t + r * rh;
+        let col;
+        if (v == null) col = rgba(T.grid, 0.5);
+        else if (useTh) col = thresholdColor(ths, v, colors[0]);
+        else col = scaleColor(colors, (v - hm.min) / span);
+        const a = clamp(prog * 1.6 - (d / nDays) * 0.6, 0, 1);
+        ctx.fillStyle = a < 1 ? rgba(col, a) : col;
+        const rr = Math.min(3, cw / 4, rh / 4);
+        roundRect(ctx, x + gap / 2, y + gap / 2, Math.max(0.5, cw - gap), Math.max(0.5, rh - gap), rr);
+        ctx.fill();
+        if (hover && hover[0] === d && hover[1] === r) {
+          ctx.strokeStyle = T.text;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+    }
+    // y labels (hours)
+    ctx.font = this._font(10);
+    ctx.fillStyle = T.sub;
+    ctx.textAlign = 'right';
+    ctx.textBaseline = 'middle';
+    const every = Math.max(1, Math.ceil(14 / rh));
+    const nice = [1, 2, 3, 4, 6, 8, 12].find((k) => k >= every) || 12;
+    for (let r = 0; r < rowsN; r += nice) {
+      ctx.fillText(hm.rowLabel(r), plot.l - 5, plot.t + r * rh + rh / 2);
+    }
+    // x labels (days)
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'top';
+    let lastR = -Infinity;
+    for (let d = 0; d < nDays; d++) {
+      const label = hm.colLabel(hm.days[d], cw);
+      const w = ctx.measureText(label).width;
+      const x = plot.l + d * cw + cw / 2;
+      if (x - w / 2 < lastR + 6 || x + w / 2 > W) continue;
+      ctx.fillText(label, x, plot.b + 5);
+      lastR = x + w / 2;
+    }
+    if (hover && m.opt.show.tooltip !== false) {
+      const [d, r] = hover;
+      const v = hm.cells[d][r];
+      const title = hm.cellTitle(hm.days[d], r);
+      const x = plot.l + d * cw + cw / 2;
+      const y = plot.t + r * rh + rh / 2;
+      this._tooltip(ctx, x, y, title, [{
+        color: v == null ? null : useTh ? thresholdColor(ths, v, colors[0]) : scaleColor(colors, (v - hm.min) / span),
+        label: hm.name,
+        value: v == null ? 'no data' : fmtNum(v, hm.decimals, m.locale) + (hm.unit ? ' ' + hm.unit : ''),
+      }]);
+    }
+  }
+}
+
+/* ------------------------------ drawing utils ---------------------------- */
+
+function roundRect(ctx, x, y, w, h, r) {
+  const rs = Array.isArray(r) ? r : [r, r, r, r];
+  const m = Math.min(Math.abs(w), Math.abs(h)) / 2;
+  const [tl, tr, br, bl] = rs.map((v) => Math.max(0, Math.min(v || 0, m)));
+  ctx.beginPath();
+  ctx.moveTo(x + tl, y);
+  ctx.lineTo(x + w - tr, y);
+  ctx.quadraticCurveTo(x + w, y, x + w, y + tr);
+  ctx.lineTo(x + w, y + h - br);
+  ctx.quadraticCurveTo(x + w, y + h, x + w - br, y + h);
+  ctx.lineTo(x + bl, y + h);
+  ctx.quadraticCurveTo(x, y + h, x, y + h - bl);
+  ctx.lineTo(x, y + tl);
+  ctx.quadraticCurveTo(x, y, x + tl, y);
+  ctx.closePath();
+}
+
+/** Draw a path through pixel points: linear, step (already expanded) or monotone cubic. */
+function tracePath(ctx, pts, curve, move) {
+  const n = pts.length;
+  if (move) ctx.moveTo(pts[0][0], pts[0][1]);
+  else ctx.lineTo(pts[0][0], pts[0][1]);
+  if (curve !== 'smooth' || n < 3) {
+    for (let i = 1; i < n; i++) ctx.lineTo(pts[i][0], pts[i][1]);
+    return;
+  }
+  // Fritsch–Carlson monotone cubic interpolation: smooth without overshoot.
+  const dx = new Array(n - 1);
+  const ms = new Array(n - 1);
+  for (let i = 0; i < n - 1; i++) {
+    dx[i] = pts[i + 1][0] - pts[i][0];
+    ms[i] = dx[i] === 0 ? 0 : (pts[i + 1][1] - pts[i][1]) / dx[i];
+  }
+  const tg = new Array(n);
+  tg[0] = ms[0];
+  tg[n - 1] = ms[n - 2];
+  for (let i = 1; i < n - 1; i++) {
+    if (ms[i - 1] * ms[i] <= 0 || dx[i - 1] === 0 || dx[i] === 0) tg[i] = 0;
+    else {
+      const w1 = 2 * dx[i] + dx[i - 1];
+      const w2 = dx[i] + 2 * dx[i - 1];
+      tg[i] = (w1 + w2) / (w1 / ms[i - 1] + w2 / ms[i]);
+    }
+  }
+  for (let i = 0; i < n - 1; i++) {
+    const h = dx[i] / 3;
+    ctx.bezierCurveTo(
+      pts[i][0] + h, pts[i][1] + tg[i] * h,
+      pts[i + 1][0] - h, pts[i + 1][1] - tg[i + 1] * h,
+      pts[i + 1][0], pts[i + 1][1],
+    );
+  }
+}
+
+function lastValue(points) {
+  for (let i = points.length - 1; i >= 0; i--) if (points[i][1] != null) return points[i][1];
+  return null;
+}
+
+function ellipsis(ctx, text, maxW) {
+  if (ctx.measureText(text).width <= maxW) return text;
+  let s = text;
+  while (s.length > 1 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
+  return s + '…';
+}

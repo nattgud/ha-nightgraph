@@ -1,0 +1,218 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NightGraph – local test bench</title>
+<style>
+  :root {
+    --primary-color: #4cc9f0;
+    --primary-text-color: #e8e8ef;
+    --secondary-text-color: #9a9ab0;
+    --primary-background-color: #0f0f17;
+    --secondary-background-color: #1f1f2b;
+    --card-background-color: #181824;
+    --ha-card-background: #181824;
+    --divider-color: #2e2e40;
+    font-family: Roboto, system-ui, sans-serif;
+  }
+  body.light {
+    --primary-text-color: #212121; --secondary-text-color: #727272; --primary-background-color: #fafafa;
+    --secondary-background-color: #f0f0f0; --card-background-color: #fff; --ha-card-background: #fff; --divider-color: #e0e0e0;
+  }
+  body { margin: 0; padding: 16px; background: var(--primary-background-color); color: var(--primary-text-color); }
+  h1 { font-size: 18px; font-weight: 500; margin: 0 0 12px; display: flex; gap: 12px; align-items: center; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(360px, 1fr)); gap: 12px; }
+  .editor-wrap { display: grid; grid-template-columns: minmax(320px, 520px) 1fr; gap: 12px; margin-bottom: 16px; }
+  .panel { background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px; }
+  pre { font-size: 11px; white-space: pre-wrap; color: var(--secondary-text-color); max-height: 200px; overflow: auto; }
+  button { font: inherit; }
+</style>
+</head>
+<body>
+<h1>NightGraph test bench <button onclick="document.body.classList.toggle('light')">Toggle light/dark</button></h1>
+<div class="editor-wrap">
+  <div class="panel" id="editor-host"></div>
+  <div><div id="preview-host"></div><pre id="yaml"></pre></div>
+</div>
+<div class="grid" id="cards"></div>
+
+<script src="../dist/ha-nightgraph.js"></script>
+<script>
+// ---- minimal ha-card stand-in ----
+customElements.define('ha-card', class extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: 'open' }).innerHTML = '<style>:host{display:block;background:var(--ha-card-background);border:1px solid var(--divider-color);border-radius:12px}</style><slot></slot>';
+  }
+});
+
+// ---- deterministic fake data ----
+const H = 3600e3;
+function rnd(seed) { let s = seed; return () => (s = (s * 16807) % 2147483647) / 2147483647; }
+const GEN = {
+  'sensor.temp_living': (t) => 21 + 1.5 * Math.sin(t / 864e5 * 2 * Math.PI) + 0.3 * Math.sin(t / 3e6),
+  'sensor.temp_outdoor': (t) => 3 + 6 * Math.sin((t / 864e5 - 0.3) * 2 * Math.PI) + 2 * Math.sin(t / 2.7e8),
+  'sensor.humidity': (t) => 45 + 10 * Math.sin(t / 5e7) + 5 * Math.cos(t / 9e6),
+  'sensor.power': (t) => Math.max(80, 400 + 900 * Math.max(0, Math.sin(t / 6e6)) + 300 * Math.sin(t / 1.1e6)),
+  'sensor.solar_power': (t) => { const h = new Date(t).getHours() + new Date(t).getMinutes() / 60; return h < 7 || h > 17 ? 0 : 2500 * Math.sin((h - 7) / 10 * Math.PI) * (0.7 + 0.3 * Math.sin(t / 7e6)); },
+  'sensor.cpu': (t) => 15 + 30 * Math.abs(Math.sin(t / 2e6)) + 10 * Math.sin(t / 3e5),
+  'sensor.co2': (t) => 600 + 500 * Math.max(0, Math.sin(t / 864e5 * 2 * Math.PI + 1)),
+  'binary_sensor.door': (t) => (Math.sin(t / 4e6) > 0.85 ? 'on' : 'off'),
+  'sensor.battery': (t) => 64,
+  'sensor.energy_heating': null, 'sensor.energy_ev': null, 'sensor.energy_house': null,
+};
+const ENERGY_RATE = { 'sensor.energy_heating': 1.1, 'sensor.energy_ev': 0.7, 'sensor.energy_house': 0.45 };
+function energyAt(id, t) { // cumulative kWh
+  const r = ENERGY_RATE[id]; const hours = (t - Date.UTC(2026, 0, 1)) / H;
+  return 1000 + r * hours + r * 0.6 * Math.sin(hours / 24 * 2 * Math.PI) * 3;
+}
+const META = {
+  'sensor.temp_living': ['Living room', '°C'], 'sensor.temp_outdoor': ['Outdoor', '°C'], 'sensor.humidity': ['Humidity', '%'],
+  'sensor.power': ['House power', 'W'], 'sensor.solar_power': ['Solar', 'W'], 'sensor.cpu': ['CPU load', '%'], 'sensor.co2': ['CO₂', 'ppm'],
+  'binary_sensor.door': ['Front door', ''], 'sensor.battery': ['Phone battery', '%'],
+  'sensor.energy_heating': ['Heating energy', 'kWh'], 'sensor.energy_ev': ['EV charger', 'kWh'], 'sensor.energy_house': ['Household', 'kWh'],
+};
+function valueAt(id, t) { return GEN[id] ? GEN[id](t) : energyAt(id, t); }
+function fmt(v) { return typeof v === 'number' ? (Math.round(v * 100) / 100).toString() : v; }
+function makeState(id, t) {
+  const [name, unit] = META[id];
+  const attrs = { friendly_name: name };
+  if (unit) attrs.unit_of_measurement = unit;
+  if (ENERGY_RATE[id]) attrs.state_class = 'total_increasing';
+  else if (unit) attrs.state_class = 'measurement';
+  if (id === 'sensor.temp_living') attrs.target_temp = 21.5;
+  return { entity_id: id, state: fmt(valueAt(id, t)), attributes: attrs, last_updated: new Date(t).toISOString(), last_changed: new Date(t).toISOString() };
+}
+
+function history(msg) {
+  const start = Date.parse(msg.start_time); const end = Date.parse(msg.end_time);
+  const out = {};
+  for (const id of msg.entity_ids) {
+    const r = rnd(id.length * 977 + 13);
+    const rows = [];
+    const step = (end - start) > 20 * 864e5 ? 30 * 60e3 : 5 * 60e3;
+    for (let t = start; t <= end; t += step * (0.5 + r())) {
+      const row = { s: fmt(valueAt(id, t)), lu: t / 1000 };
+      if (!msg.no_attributes && (rows.length === 0 || !msg.minimal_response)) row.a = makeState(id, t).attributes;
+      rows.push(row);
+    }
+    out[id] = rows;
+  }
+  return out;
+}
+
+function addPeriod(t, p) {
+  const d = new Date(t);
+  if (p === '5minute') return t + 5 * 60e3;
+  if (p === 'hour') return t + H;
+  if (p === 'day') { d.setDate(d.getDate() + 1); return d.getTime(); }
+  if (p === 'week') { d.setDate(d.getDate() + 7); return d.getTime(); }
+  d.setMonth(d.getMonth() + 1); return d.getTime();
+}
+function floorPeriod(t, p) {
+  const d = new Date(t);
+  if (p === '5minute') return Math.floor(t / 3e5) * 3e5;
+  d.setMinutes(0, 0, 0); if (p === 'hour') return d.getTime();
+  d.setHours(0); if (p === 'day') return d.getTime();
+  if (p === 'week') { d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime(); }
+  d.setDate(1); return d.getTime();
+}
+function statistics(msg) {
+  const start = Date.parse(msg.start_time); const end = Math.min(Date.now(), Date.parse(msg.end_time));
+  const out = {};
+  for (const id of msg.statistic_ids) {
+    const rows = [];
+    for (let t = floorPeriod(start, msg.period); t < end; t = addPeriod(t, msg.period)) {
+      const te = addPeriod(t, msg.period);
+      if (ENERGY_RATE[id]) {
+        const a = energyAt(id, t); const b = energyAt(id, Math.min(te, Date.now()));
+        rows.push({ start: t, end: te, sum: b - 1000, state: b, change: b - a });
+      } else {
+        let mn = Infinity, mx = -Infinity, acc = 0, n = 0;
+        for (let x = t; x < Math.min(te, Date.now()); x += (te - t) / 12) { const v = valueAt(id, x); mn = Math.min(mn, v); mx = Math.max(mx, v); acc += v; n++; }
+        if (n) rows.push({ start: t, end: te, mean: acc / n, min: mn, max: mx });
+      }
+    }
+    out[id] = rows;
+  }
+  return out;
+}
+
+function makeHass() {
+  const now = Date.now();
+  const states = {};
+  for (const id of Object.keys(META)) states[id] = makeState(id, now);
+  return {
+    states,
+    language: 'en',
+    locale: { language: 'en-GB' },
+    entities: { 'sensor.temp_living': { display_precision: 1 } },
+    callWS: async (msg) => {
+      await new Promise((r) => setTimeout(r, 150));
+      if (msg.type === 'history/history_during_period') return history(msg);
+      if (msg.type === 'recorder/statistics_during_period') return statistics(msg);
+      if (msg.type === 'recorder/get_statistics_metadata') {
+        return msg.statistic_ids.filter((id) => META[id]).map((id) => ({ statistic_id: id, has_sum: !!ENERGY_RATE[id], has_mean: !ENERGY_RATE[id], statistics_unit_of_measurement: META[id][1], name: META[id][0] }));
+      }
+      throw new Error('unknown ws ' + msg.type);
+    },
+  };
+}
+
+const CONFIGS = [
+  { title: 'Temperature', chart_type: 'line', hours_to_show: 48, entities: ['sensor.temp_living', { entity: 'sensor.temp_outdoor', type: 'area' }, { entity: 'sensor.humidity', axis: 'right', dash: '4 4', line_width: 1.5 }], show: { min_max: true } },
+  { title: 'Energy per day (statistics)', chart_type: 'bar', source: 'statistics', span: 'this_month', stacked: true, entities: ['sensor.energy_heating', 'sensor.energy_ev', 'sensor.energy_house'] },
+  { title: 'Power (hourly bars from history)', chart_type: 'bar', hours_to_show: 24, period: 'hour', entities: ['sensor.power', 'sensor.solar_power'], show: { average: true } },
+  { chart_type: 'sparkline', hours_to_show: 12, height: 120, entities: ['sensor.cpu'], show: { glow: true } },
+  { title: 'Gauges', chart_type: 'gauge', height: 160, thresholds: [{ value: 0, color: '#06d6a0' }, { value: 800, color: '#ffb703' }, { value: 1000, color: '#ef476f' }], gauge: { min: 400, max: 1400 }, entities: ['sensor.co2', { entity: 'sensor.battery', min: 0, max: 100 }] },
+  { title: 'Energy split this month', chart_type: 'donut', source: 'statistics', span: 'this_month', entities: ['sensor.energy_heating', 'sensor.energy_ev', 'sensor.energy_house'] },
+  { title: 'Outdoor temperature heatmap', chart_type: 'heatmap', source: 'statistics', hours_to_show: 24 * 14, heatmap: { scheme: 'thermal' }, entities: ['sensor.temp_outdoor'] },
+  { title: 'CO₂ with threshold colors', chart_type: 'area', hours_to_show: 24, color_by_threshold: true, thresholds: [{ value: 800, color: '#ffb703', label: 'Ventilate' }, { value: 1000, color: '#ef476f', label: 'High' }], entities: ['sensor.co2'] },
+  { title: 'Door (step)', chart_type: 'line', curve: 'step', hours_to_show: 24, height: 100, show: { y_axis: false, states: false }, entities: [{ entity: 'binary_sensor.door', type: 'area' }] },
+  { title: 'Pie (current power)', chart_type: 'pie', entities: ['sensor.power', 'sensor.solar_power'] },
+  { title: 'Outdoor °C — 1 year weekly', chart_type: 'line', source: 'statistics', hours_to_show: 8760, period: 'week', entities: [{ entity: 'sensor.temp_outdoor', stat_type: 'max', name: 'Max' }, { entity: 'sensor.temp_outdoor', stat_type: 'mean', name: 'Mean' }, { entity: 'sensor.temp_outdoor', stat_type: 'min', name: 'Min' }] },
+  { title: 'Living room target (attribute)', chart_type: 'line', hours_to_show: 6, entities: ['sensor.temp_living', { entity: 'sensor.temp_living', attribute: 'target_temp', name: 'Target', curve: 'step' }] },
+];
+
+let hass = makeHass();
+const cards = [];
+for (const cfg of CONFIGS) {
+  const el = document.createElement('nightgraph-card');
+  el.setConfig(cfg);
+  el.hass = hass;
+  document.getElementById('cards').appendChild(el);
+  cards.push(el);
+}
+
+// editor + live preview
+const preview = document.createElement('nightgraph-card');
+let editCfg = JSON.parse(JSON.stringify(CONFIGS[0]));
+preview.setConfig(editCfg);
+preview.hass = hass;
+document.getElementById('preview-host').appendChild(preview);
+cards.push(preview);
+const editor = document.createElement('nightgraph-card-editor');
+editor.hass = hass;
+editor.setConfig(editCfg);
+editor.addEventListener('config-changed', (e) => {
+  editCfg = e.detail.config;
+  document.getElementById('yaml').textContent = JSON.stringify(editCfg, null, 2);
+  try { preview.setConfig(editCfg); } catch (err) { document.getElementById('yaml').textContent = 'ERROR: ' + err.message; }
+  editor.setConfig(editCfg);
+});
+document.getElementById('editor-host').appendChild(editor);
+document.getElementById('yaml').textContent = JSON.stringify(editCfg, null, 2);
+
+// live updates every 3 seconds
+setInterval(() => {
+  hass = { ...hass, states: { ...hass.states } };
+  for (const id of ['sensor.power', 'sensor.cpu', 'sensor.co2', 'sensor.temp_living']) hass.states[id] = makeState(id, Date.now());
+  for (const c of cards) c.hass = hass;
+  editor.hass = hass;
+}, 3000);
+
+window.addEventListener('hass-more-info', (e) => console.log('more-info', e.detail));
+</script>
+</body>
+</html>
