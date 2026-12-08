@@ -690,6 +690,13 @@ class NightGraphCardEditor extends HTMLElement {
     const several = extra.length > 0;
     const titleHelp = 'Shown above the axis when the chart has more than two axes. Default: the unit.';
     let html = '';
+    if (time && type !== 'sparkline') {
+      html += '<div class="h">X axis</div>';
+      html += this._fields([
+        { p: 'x_axis.density', l: 'Time labels', t: 'select', o: [['', 'Normal'], ['fewer', 'Fewer'], ['more', 'More'], ['most', 'Most']], h: 'More labels also allow steps of seconds and 2 minutes on short spans.' },
+        { p: 'x_axis.interval', l: 'Time between labels', t: 'text', ph: 'auto', h: 'A fixed step, e.g. 30min, 1h, 1d. Labels that would overlap are skipped.' },
+      ]);
+    }
     if (time) {
       html += '<div class="h">Y axes</div>';
       html += this._fields([

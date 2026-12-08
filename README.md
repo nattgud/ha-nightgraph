@@ -160,6 +160,7 @@ entities:
 | `animate` | `true` | Entry animations |
 | `transparent` | `false` | No card background |
 | `click_opens_more_info` | `true` | |
+| `x_axis` | | `{density, interval}`. `density`: `fewer`, `more` or `most` time labels (`more` and `most` also allow steps of seconds and 2 minutes on short spans). `interval`: a fixed step between labels, e.g. `10min`, `1h`, `1d`; labels that would overlap are skipped |
 | `y_axis` / `y_axis_right` | | `{min, max, unit, decimals, label}` |
 | `axes_by_unit` | `false` | One Y axis per unit. The first unit gets the left axis, the second the right one, and every further unit its own axis. Entities with an `axis` of their own keep it |
 | `y_axes` | | Settings for extra axes, keyed by axis name: `{side, label, min, max, unit, decimals}`. `side` is `left` or `right` (default: the side with fewer axes) |

@@ -299,10 +299,19 @@ function floorUnit(t, unit) {
 const UNIT_MS = { '5minute': 5 * MIN, '15minute': 15 * MIN, hour: HOUR, day: DAY, week: 7 * DAY, month: 30 * DAY, year: 365 * DAY };
 
 /** Calendar-aligned tick positions for a time range. */
-function timeTicks(start, end, maxTicks) {
+function timeTicks(start, end, maxTicks, opts) {
   const span = end - start;
+  // a fixed step from the config (x_axis.interval), unless it would give far too many ticks
+  const fixed = opts && opts.step > 0 && span / opts.step <= 500 ? opts.step : 0;
+  if (fixed) {
+    if (fixed >= DAY && fixed % (7 * DAY) === 0 && fixed / (7 * DAY) === 1) return timeTicksFrom(start, end, [1, 'week']);
+    if (fixed >= DAY && fixed % DAY === 0) return timeTicksFrom(start, end, [fixed / DAY, 'day']);
+    return timeTicksFrom(start, end, [fixed, 'ms']);
+  }
   const steps = [
-    [MIN, 'ms'], [5 * MIN, 'ms'], [10 * MIN, 'ms'], [15 * MIN, 'ms'], [30 * MIN, 'ms'],
+    // seconds and 2 min only when asked for more labels, so the default stays as before
+    ...(opts && opts.fine ? [[5000, 'ms'], [10000, 'ms'], [15000, 'ms'], [30000, 'ms']] : []),
+    [MIN, 'ms'], ...(opts && opts.fine ? [[2 * MIN, 'ms']] : []), [5 * MIN, 'ms'], [10 * MIN, 'ms'], [15 * MIN, 'ms'], [30 * MIN, 'ms'],
     [HOUR, 'ms'], [2 * HOUR, 'ms'], [3 * HOUR, 'ms'], [6 * HOUR, 'ms'], [12 * HOUR, 'ms'],
     [1, 'day'], [2, 'day'], [7, 'week'], [1, 'month'], [3, 'month'], [6, 'month'], [1, 'year'],
   ];
@@ -311,12 +320,17 @@ function timeTicks(start, end, maxTicks) {
     const approx = s[1] === 'ms' ? s[0] : s[0] * UNIT_MS[s[1] === 'week' ? 'day' : s[1]];
     if (span / approx <= maxTicks) { pick = s; break; }
   }
+  return timeTicksFrom(start, end, pick);
+}
+
+/** Ticks from start to end for one step: [ms, 'ms'] or [n, 'day' | 'week' | 'month' | 'year']. */
+function timeTicksFrom(start, end, pick) {
   const ticks = [];
   const [n, kind] = pick;
   if (kind === 'ms') {
     const off = -new Date(start).getTimezoneOffset() * MIN;
     for (let t = Math.ceil((start + off) / n) * n - off; t <= end && ticks.length < 500; t += n) ticks.push(t);
-    return { ticks, unit: n >= DAY ? 'day' : 'time' };
+    return { ticks, unit: n >= DAY ? 'day' : n % MIN ? 'sec' : 'time' };
   }
   let t;
   if (kind === 'day') { t = startOfDay(start); if (t < start) t = addUnit(t, 'day'); }
@@ -332,6 +346,7 @@ function timeTicks(start, end, maxTicks) {
 
 function fmtTimeTick(t, unit, locale) {
   const d = new Date(t);
+  if (unit === 'sec') return dateFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(d);
   if (unit === 'time') {
     if (d.getHours() === 0 && d.getMinutes() === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
     return dateFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(d);

@@ -506,7 +506,10 @@ class NGChart {
 
     /* --- grid --- */
     const gridAx = axes.left.used ? axes.left : axes.right.used ? axes.right : named[0] || axes.left;
-    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / 56)));
+    // x labels: about one per 56 px, or what x_axis.density / x_axis.interval ask for
+    const xo = (o.x_axis && typeof o.x_axis === 'object') ? o.x_axis : {};
+    const xPx = { fewer: 90, more: 36, most: 24 }[xo.density] || 56;
+    const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / xPx)), { step: parseDuration(xo.interval) || 0, fine: xPx < 56 });
     if (show.grid && !spark) {
       ctx.strokeStyle = T.grid;
       ctx.lineWidth = 1;
