@@ -144,10 +144,11 @@ class NightGraphCardEditor extends HTMLElement {
     const p = el.dataset && el.dataset.p;
     if (!p) return;
     const t = el.dataset.t;
-    if (live && !(t === 'color' || t === 'bool' || t === 'range')) return;
+    if (live && !(t === 'color' || t === 'bool' || t === 'boolinv' || t === 'range')) return;
     if (!live && (t === 'color' || t === 'range')) return;
     let v;
     if (t === 'bool') v = el.checked;
+    else if (t === 'boolinv') v = el.checked ? undefined : true; // checked = shown, stored as hide_* only when hidden
     else if (t === 'number' || t === 'range') v = el.value === '' ? undefined : +el.value;
     else v = el.value === '' ? undefined : el.value;
     if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
@@ -274,10 +275,15 @@ class NightGraphCardEditor extends HTMLElement {
         return `<label class="${cls}"><span>${esc(f.l)}</span><input type="text" list="ng-entities" data-p="${f.p}" data-t="text"${rr} value="${esc(v || '')}" placeholder="sensor.living_room_temperature" spellcheck="false" autocomplete="off">${help}</label>`;
       case 'attr': {
         const st = this._hass && f.entity && this._hass.states[f.entity];
-        const attrs = st ? Object.keys(st.attributes).filter((k) => toNumber(st.attributes[k]) != null) : [];
+        // every attribute except display metadata; numeric ones first
+        const skip = ['friendly_name', 'icon', 'entity_picture', 'unit_of_measurement', 'device_class', 'state_class', 'supported_features', 'attribution', 'restored', 'editable', 'options'];
+        const all = st ? Object.keys(st.attributes).filter((k) => !skip.includes(k)) : [];
+        const isNumAttr = (k) => toNumber(st.attributes[k]) != null;
+        const attrs = all.filter(isNumAttr).concat(all.filter((k) => !isNumAttr(k)));
         if (v && !attrs.includes(v)) attrs.unshift(v);
-        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"><option value="">State (default)</option>${
-          attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(a)}</option>`).join('')
+        const label = (a) => (st && a in st.attributes && !isNumAttr(a) ? `${a} (no number right now)` : a);
+        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}><option value="">State (default)</option>${
+          attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(label(a))}</option>`).join('')
         }</select>${help}</label>`;
       }
       default:
@@ -362,8 +368,8 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('color'), l: 'Color', t: 'color', def: PALETTE[i % PALETTE.length] },
           { p: P('type'), l: 'Draw as', t: 'select', o: OPT.series_type, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
           { p: P('axis'), l: 'Y axis', t: 'select', o: OPT.axis, if: () => ['line', 'area', 'bar'].includes(type) },
-          { p: P('attribute'), l: 'Attribute', t: 'attr', entity: ec.entity, if: () => !this._stats() },
-          { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' },
+          { p: P('attribute'), l: 'Data from attribute', t: 'attr', entity: ec.entity, rr: true, h: ec.attribute && this._stats() ? 'Attributes always use history, since long-term statistics have no attributes.' : '' },
+          { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },
           { p: P('aggregate'), l: 'Aggregate', t: 'select', o: [['', 'Same as chart']].concat(OPT.aggregate.slice(1)), if: () => !this._stats() && (sType === 'bar' || type === 'heatmap') },
           { p: P('unit'), l: 'Unit', t: 'text', ph: (st && st.attributes.unit_of_measurement) || '' },
           { p: P('decimals'), l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
@@ -521,6 +527,14 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'transparent', l: 'Transparent card background', t: 'bool' },
       { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },
     ]);
+    if (['line', 'area', 'bar'].includes(type) && this._brushOn() && (this._c.entities || []).length) {
+      html += '<div class="h">Entities in the brush</div><p class="hint">Choose which entities are drawn in the overview below the chart.</p>';
+      (this._c.entities || []).forEach((ec, i) => {
+        const st = this._hass && this._hass.states[ec.entity];
+        const name = ec.name || (st && st.attributes.friendly_name) || ec.entity || `Entity ${i + 1}`;
+        html += `<label class="sw full"><input type="checkbox" data-p="entities.${i}.hide_in_brush" data-t="boolinv"${ec.hide_in_brush ? '' : ' checked'}><i></i>${esc(name)}${ec.attribute ? ` <small>(${esc(ec.attribute)})</small>` : ''}</label>`;
+      });
+    }
     return html;
   }
 

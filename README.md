@@ -174,7 +174,7 @@ entities:
 | `name`, `color`, `unit`, `decimals` | Display overrides. `color` accepts any CSS color or `var(--x)` |
 | `type` | `line`, `area` or `bar`, to mix types in one chart |
 | `axis` | `left` or `right` |
-| `attribute` | Chart an attribute instead of the state |
+| `attribute` | Chart an attribute instead of the state, e.g. `current_temperature` on a climate entity. Attributes are always read from the history, also when the chart uses statistics |
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
 | `multiply`, `offset`, `invert` | Transform values |
 | `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
@@ -182,7 +182,7 @@ entities:
 | `threshold_style`, `threshold_outline_width` | Threshold style for this entity (`color` or `outline`) and outline width (override the card values) |
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
-| `hide_in_brush` | Leave this entity out of the brush overview |
+| `hide_in_brush` | Leave this entity out of the brush overview (in the editor: *Appearance* → *Entities in the brush*) |
 
 ### Theming
 

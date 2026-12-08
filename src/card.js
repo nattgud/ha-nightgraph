@@ -294,7 +294,11 @@ class NightGraphCard extends HTMLElement {
     return 'time';
   }
 
-  _source(ec) { return (ec && ec.source) || this._config.source; }
+  _source(ec) {
+    // attributes are only in the history (long-term statistics have no attributes)
+    if (ec && ec.attribute) return 'history';
+    return (ec && ec.source) || this._config.source;
+  }
 
   _usesHistory(ec) {
     const k = this._kind();
