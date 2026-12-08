@@ -295,12 +295,12 @@ class NGChart {
       }
     }
 
-    const thGradient = (ax, base, alphaTop, alphaBottom) => {
+    const thGradient = (ax, base, alphaTop, alphaBottom, strength = 1) => {
       const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
       const stops = [[0, base]];
       for (const th of ths) {
         const f = clamp((th.value - ax.min) / (ax.max - ax.min), 0, 1);
-        stops.push([f, th.color]);
+        stops.push([f, strength >= 1 ? th.color : mixColor(base, th.color, strength)]);
       }
       let prev = base;
       for (let i = 0; i < stops.length; i++) {
@@ -382,7 +382,7 @@ class NGChart {
         const fo = s.fillOpacity != null ? +s.fillOpacity : 0.3;
         const baseY = Y(ax, clamp(0, ax.min, ax.max));
         let fill;
-        if (useTh) fill = thGradient(ax, s.color, fo, fo * 0.1);
+        if (useTh) fill = thGradient(ax, s.color, fo, fo * 0.1, s.thStrength);
         else {
           fill = ctx.createLinearGradient(0, plot.t, 0, plot.b);
           fill.addColorStop(0, rgba(s.color, fo));
@@ -404,7 +404,7 @@ class NGChart {
         ctx.lineWidth = lw;
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
-        ctx.strokeStyle = useTh ? thGradient(ax, s.color) : s.color;
+        ctx.strokeStyle = useTh ? thGradient(ax, s.color, undefined, undefined, s.thStrength) : s.color;
         if (s.dash) ctx.setLineDash(String(s.dash).split(/[ ,]+/).map(Number));
         if (show.glow) { ctx.shadowColor = rgba(s.color, 0.8); ctx.shadowBlur = 10; }
         for (const seg of segs) {
@@ -851,7 +851,7 @@ class NGChart {
         ctx.stroke();
       }
       // value arc
-      const col = thresholdColor(ths, v, s.color);
+      const col = thresholdColor(ths, v, s.color, s.thStrength);
       if (isNum(v) && f > 0) {
         const gr = ctx.createLinearGradient(cx - R, cy, cx + R, cy);
         gr.addColorStop(0, rgba(col, 0.75));
@@ -1047,7 +1047,7 @@ class NGChart {
         const y = plot.t + r * rh;
         let col;
         if (v == null) col = rgba(T.grid, 0.5);
-        else if (useTh) col = thresholdColor(ths, v, colors[0]);
+        else if (useTh) col = thresholdColor(ths, v, colors[0], hm.thStrength);
         else col = scaleColor(colors, (v - hm.min) / span);
         const a = clamp(prog * 1.6 - (d / nDays) * 0.6, 0, 1);
         ctx.fillStyle = a < 1 ? rgba(col, a) : col;
@@ -1090,7 +1090,7 @@ class NGChart {
       const x = plot.l + d * cw + cw / 2;
       const y = plot.t + r * rh + rh / 2;
       this._tooltip(ctx, x, y, title, [{
-        color: v == null ? null : useTh ? thresholdColor(ths, v, colors[0]) : scaleColor(colors, (v - hm.min) / span),
+        color: v == null ? null : useTh ? thresholdColor(ths, v, colors[0], hm.thStrength) : scaleColor(colors, (v - hm.min) / span),
         label: hm.name,
         value: v == null ? 'no data' : fmtNum(v, hm.decimals, m.locale) + (hm.unit ? ' ' + hm.unit : ''),
       }]);

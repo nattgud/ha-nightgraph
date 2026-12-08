@@ -514,6 +514,7 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        thStrength: thStrength(ec.threshold_strength !== undefined && ec.threshold_strength !== '' ? ec.threshold_strength : c.threshold_strength),
         dash: ec.dash,
         min: ec.min !== undefined ? +ec.min : undefined,
         max: ec.max !== undefined ? +ec.max : undefined,
@@ -641,6 +642,7 @@ class NightGraphCard extends HTMLElement {
       unit: s.unit,
       decimals: s.decimals,
       name: s.name,
+      thStrength: s.thStrength,
       rowLabel: (r) => String(r).padStart(2, '0'),
       colLabel: (d, cw) => (cw > 34
         ? dateFormat(L, { weekday: 'short', day: 'numeric' }).format(new Date(d))

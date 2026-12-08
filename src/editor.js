@@ -364,6 +364,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('curve'), l: 'Line curve', t: 'select', o: [['', 'Same as chart']].concat(OPT.curve), if: () => time && sType !== 'bar' },
           { p: P('line_width'), l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5, ph: String(this._val('line_width')), if: () => time && sType !== 'bar' },
           { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
+          { p: P('threshold_strength'), l: 'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
           { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
           { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
           { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
@@ -448,7 +449,8 @@ class NightGraphCardEditor extends HTMLElement {
       html += '<button class="btn" data-act="add-th">+ Add threshold</button>';
       html += '<div style="height:10px"></div>';
       html += this._fields([
-        { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge' },
+        { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge', rr: true },
+        { p: 'threshold_strength', l: 'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: '100', if: () => type === 'gauge' || this._val('color_by_threshold') },
         { p: 'show.thresholds', l: 'Show threshold lines', t: 'bool', if: () => time },
         { p: 'show.threshold_bands', l: 'Shade threshold bands', t: 'bool', if: () => time },
         { p: 'fit_thresholds', l: 'Always fit thresholds in view', t: 'bool', if: () => time },

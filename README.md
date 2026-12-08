@@ -124,6 +124,7 @@ entities:
 | `decimals` | auto | Decimals for all values |
 | `thresholds` | | List of `{value, color, label}` |
 | `color_by_threshold` | `false` | Color lines, bars and heatmaps by threshold |
+| `threshold_strength` | `100` | How strongly threshold colors apply, in percent (0 = entity color, 100 = full threshold color). Can be set per entity. |
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |
 | `zoom` | `true` | Drag to zoom |
 | `animate` | `true` | Entry animations |
@@ -149,6 +150,7 @@ entities:
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
 | `multiply`, `offset`, `invert` | Transform values |
 | `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
+| `threshold_strength` | Threshold color strength for this entity, 0–100 % (overrides the card value) |
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
 

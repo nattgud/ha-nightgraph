@@ -125,12 +125,19 @@ function toHex(c) {
   return '#' + p.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
-/** Pick the threshold color for a value (highest threshold whose value <= v). */
-function thresholdColor(thresholds, v, base) {
+/** Pick the threshold color for a value (highest threshold whose value <= v).
+ *  strength (0..1) blends from the base color (0) to the full threshold color (1). */
+function thresholdColor(thresholds, v, base, strength = 1) {
   let col = base;
   if (!thresholds || !isNum(v)) return col;
   for (const th of thresholds) if (v >= th.value) col = th.color;
-  return col;
+  return col === base || strength >= 1 ? col : mixColor(base, col, clamp(strength, 0, 1));
+}
+
+/** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
+function thStrength(pct) {
+  const n = parseFloat(pct);
+  return isFinite(n) ? clamp(n / 100, 0, 1) : 1;
 }
 
 /* ----------------------------- numbers --------------------------------- */

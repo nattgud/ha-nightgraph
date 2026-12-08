@@ -1,7 +1,7 @@
-/*! NightGraph v1.0.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.1.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.0.0';
+const NG_VERSION = '1.1.0';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -130,12 +130,19 @@ function toHex(c) {
   return '#' + p.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
-/** Pick the threshold color for a value (highest threshold whose value <= v). */
-function thresholdColor(thresholds, v, base) {
+/** Pick the threshold color for a value (highest threshold whose value <= v).
+ *  strength (0..1) blends from the base color (0) to the full threshold color (1). */
+function thresholdColor(thresholds, v, base, strength = 1) {
   let col = base;
   if (!thresholds || !isNum(v)) return col;
   for (const th of thresholds) if (v >= th.value) col = th.color;
-  return col;
+  return col === base || strength >= 1 ? col : mixColor(base, col, clamp(strength, 0, 1));
+}
+
+/** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
+function thStrength(pct) {
+  const n = parseFloat(pct);
+  return isFinite(n) ? clamp(n / 100, 0, 1) : 1;
 }
 
 /* ----------------------------- numbers --------------------------------- */
@@ -641,12 +648,12 @@ class NGChart {
       }
     }
 
-    const thGradient = (ax, base, alphaTop, alphaBottom) => {
+    const thGradient = (ax, base, alphaTop, alphaBottom, strength = 1) => {
       const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
       const stops = [[0, base]];
       for (const th of ths) {
         const f = clamp((th.value - ax.min) / (ax.max - ax.min), 0, 1);
-        stops.push([f, th.color]);
+        stops.push([f, strength >= 1 ? th.color : mixColor(base, th.color, strength)]);
       }
       let prev = base;
       for (let i = 0; i < stops.length; i++) {
@@ -728,7 +735,7 @@ class NGChart {
         const fo = s.fillOpacity != null ? +s.fillOpacity : 0.3;
         const baseY = Y(ax, clamp(0, ax.min, ax.max));
         let fill;
-        if (useTh) fill = thGradient(ax, s.color, fo, fo * 0.1);
+        if (useTh) fill = thGradient(ax, s.color, fo, fo * 0.1, s.thStrength);
         else {
           fill = ctx.createLinearGradient(0, plot.t, 0, plot.b);
           fill.addColorStop(0, rgba(s.color, fo));
@@ -750,7 +757,7 @@ class NGChart {
         ctx.lineWidth = lw;
         ctx.lineJoin = 'round';
         ctx.lineCap = 'round';
-        ctx.strokeStyle = useTh ? thGradient(ax, s.color) : s.color;
+        ctx.strokeStyle = useTh ? thGradient(ax, s.color, undefined, undefined, s.thStrength) : s.color;
         if (s.dash) ctx.setLineDash(String(s.dash).split(/[ ,]+/).map(Number));
         if (show.glow) { ctx.shadowColor = rgba(s.color, 0.8); ctx.shadowBlur = 10; }
         for (const seg of segs) {
@@ -1197,7 +1204,7 @@ class NGChart {
         ctx.stroke();
       }
       // value arc
-      const col = thresholdColor(ths, v, s.color);
+      const col = thresholdColor(ths, v, s.color, s.thStrength);
       if (isNum(v) && f > 0) {
         const gr = ctx.createLinearGradient(cx - R, cy, cx + R, cy);
         gr.addColorStop(0, rgba(col, 0.75));
@@ -1393,7 +1400,7 @@ class NGChart {
         const y = plot.t + r * rh;
         let col;
         if (v == null) col = rgba(T.grid, 0.5);
-        else if (useTh) col = thresholdColor(ths, v, colors[0]);
+        else if (useTh) col = thresholdColor(ths, v, colors[0], hm.thStrength);
         else col = scaleColor(colors, (v - hm.min) / span);
         const a = clamp(prog * 1.6 - (d / nDays) * 0.6, 0, 1);
         ctx.fillStyle = a < 1 ? rgba(col, a) : col;
@@ -1436,7 +1443,7 @@ class NGChart {
       const x = plot.l + d * cw + cw / 2;
       const y = plot.t + r * rh + rh / 2;
       this._tooltip(ctx, x, y, title, [{
-        color: v == null ? null : useTh ? thresholdColor(ths, v, colors[0]) : scaleColor(colors, (v - hm.min) / span),
+        color: v == null ? null : useTh ? thresholdColor(ths, v, colors[0], hm.thStrength) : scaleColor(colors, (v - hm.min) / span),
         label: hm.name,
         value: v == null ? 'no data' : fmtNum(v, hm.decimals, m.locale) + (hm.unit ? ' ' + hm.unit : ''),
       }]);
@@ -2215,6 +2222,7 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        thStrength: thStrength(ec.threshold_strength !== undefined && ec.threshold_strength !== '' ? ec.threshold_strength : c.threshold_strength),
         dash: ec.dash,
         min: ec.min !== undefined ? +ec.min : undefined,
         max: ec.max !== undefined ? +ec.max : undefined,
@@ -2342,6 +2350,7 @@ class NightGraphCard extends HTMLElement {
       unit: s.unit,
       decimals: s.decimals,
       name: s.name,
+      thStrength: s.thStrength,
       rowLabel: (r) => String(r).padStart(2, '0'),
       colLabel: (d, cw) => (cw > 34
         ? dateFormat(L, { weekday: 'short', day: 'numeric' }).format(new Date(d))
@@ -2813,6 +2822,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('curve'), l: 'Line curve', t: 'select', o: [['', 'Same as chart']].concat(OPT.curve), if: () => time && sType !== 'bar' },
           { p: P('line_width'), l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5, ph: String(this._val('line_width')), if: () => time && sType !== 'bar' },
           { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
+          { p: P('threshold_strength'), l: 'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
           { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
           { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
           { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
@@ -2897,7 +2907,8 @@ class NightGraphCardEditor extends HTMLElement {
       html += '<button class="btn" data-act="add-th">+ Add threshold</button>';
       html += '<div style="height:10px"></div>';
       html += this._fields([
-        { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge' },
+        { p: 'color_by_threshold', l: 'Color by threshold', t: 'bool', if: () => type !== 'gauge', rr: true },
+        { p: 'threshold_strength', l: 'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: '100', if: () => type === 'gauge' || this._val('color_by_threshold') },
         { p: 'show.thresholds', l: 'Show threshold lines', t: 'bool', if: () => time },
         { p: 'show.threshold_bands', l: 'Shade threshold bands', t: 'bool', if: () => time },
         { p: 'fit_thresholds', l: 'Always fit thresholds in view', t: 'bool', if: () => time },
