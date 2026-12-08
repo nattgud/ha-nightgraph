@@ -299,7 +299,7 @@ class NightGraphCard extends HTMLElement {
 
   _source(ec) {
     // attributes are only in the history (long-term statistics have no attributes)
-    if (ec && ec.attribute) return 'history';
+    if (ec && (ec.attribute || ec.data_generator)) return 'history';
     return (ec && ec.source) || this._config.source;
   }
 
@@ -412,7 +412,7 @@ class NightGraphCard extends HTMLElement {
       const fetchStart = range[0] - (this._kind() === 'heatmap' ? 0 : Math.min(HOUR, (range[1] - range[0]) * 0.02));
       const fetchEnd = Math.min(Date.now(), range[1]);
       const jobs = [];
-      const plain = [...new Set(histEcs.filter((e) => !e.attribute).map((e) => e.entity))];
+      const plain = [...new Set(histEcs.filter((e) => !e.attribute && !e.data_generator).map((e) => e.entity))];
       const withAttr = [...new Set(histEcs.filter((e) => e.attribute && !this._attrSeries(e)).map((e) => e.entity))];
       jobs.push(plain.length && fetchStart < fetchEnd ? fetchHistory(hass, plain, fetchStart, fetchEnd, false) : Promise.resolve({}));
       jobs.push(withAttr.length && fetchStart < fetchEnd ? fetchHistory(hass, withAttr, fetchStart, fetchEnd, true) : Promise.resolve({}));
@@ -525,6 +525,7 @@ class NightGraphCard extends HTMLElement {
 
   /** Is this entity's attribute a list drawn as its own time series? */
   _attrSeries(ec) {
+    if (ec && ec.data_generator) return true;
     if (!(ec && ec.attribute)) return false;
     const mode = this._plan(ec).mode;
     return mode === 'series' || mode === 'custom';
@@ -533,9 +534,14 @@ class NightGraphCard extends HTMLElement {
   _attrSeriesPoints(ec) {
     const st = this._hass && this._hass.states[ec.entity];
     if (!st) return [];
+    if (ec.data_generator) {
+      const r = runGenerator(ec.data_generator, st, this._hass);
+      if (r.error && !this._genWarned) { this._genWarned = true; console.warn('nightgraph-card: data_generator:', r.error); }
+      return r.points;
+    }
     const pl = attrPlan(st.attributes, ec);
     if (pl.mode === 'custom') {
-      return attrCustomSeries(getAttr(st.attributes, pl.path), ec.row_time, ec.row_value || (pl.rowPath ? pl.rowPath : ''), this._rowSpacing(ec));
+      return attrCustomSeries(getAttr(st.attributes, pl.path), ec.row_time, ec.row_value || (pl.rowPath ? pl.rowPath : ''), this._rowSpacing(ec), ec.row_match, ec.row_match_key);
     }
     return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey, this._rowSpacing(ec));
   }
@@ -864,10 +870,11 @@ function histKey(ec) {
   let k = ec.entity + (ec.attribute ? '|' + ec.attribute : '');
   // two entries may read the same attribute in different ways
   if (ec.attribute) {
-    const extra = ['attribute_list', 'attribute_value_key', 'attribute_time_key', 'attribute_interval', 'row_time', 'row_value']
+    const extra = ['attribute_list', 'attribute_value_key', 'attribute_time_key', 'attribute_interval', 'row_time', 'row_value', 'row_match', 'row_match_key']
       .filter((x) => ec[x] != null && ec[x] !== '').map((x) => `${x}=${ec[x]}`);
     if (extra.length) k += '|' + extra.join('|');
   }
+  if (ec.data_generator) k += '|js=' + ec.data_generator;
   return k;
 }
 

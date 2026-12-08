@@ -60,6 +60,7 @@ const GEN = {
   'sensor.co2': (t) => 600 + 500 * Math.max(0, Math.sin(t / 864e5 * 2 * Math.PI + 1)),
   'binary_sensor.door': (t) => (Math.sin(t / 4e6) > 0.85 ? 'on' : 'off'),
   'sensor.battery': (t) => 64,
+  'sensor.price_slots': (t) => 1.2,
   'sensor.energy_heating': null, 'sensor.energy_ev': null, 'sensor.energy_house': null,
 };
 const ENERGY_RATE = { 'sensor.energy_heating': 1.1, 'sensor.energy_ev': 0.7, 'sensor.energy_house': 0.45 };
@@ -70,7 +71,7 @@ function energyAt(id, t) { // cumulative kWh
 const META = {
   'sensor.temp_living': ['Living room', '°C'], 'sensor.temp_outdoor': ['Outdoor', '°C'], 'sensor.humidity': ['Humidity', '%'],
   'sensor.power': ['House power', 'W'], 'sensor.solar_power': ['Solar', 'W'], 'sensor.cpu': ['CPU load', '%'], 'sensor.co2': ['CO₂', 'ppm'],
-  'binary_sensor.door': ['Front door', ''], 'sensor.battery': ['Phone battery', '%'],
+  'binary_sensor.door': ['Front door', ''], 'sensor.battery': ['Phone battery', '%'], 'sensor.price_slots': ['Price per quarter', 'kr/kWh'],
   'sensor.energy_heating': ['Heating energy', 'kWh'], 'sensor.energy_ev': ['EV charger', 'kWh'], 'sensor.energy_house': ['Household', 'kWh'],
 };
 function valueAt(id, t) { return GEN[id] ? GEN[id](t) : energyAt(id, t); }
@@ -82,6 +83,11 @@ function makeState(id, t) {
   if (ENERGY_RATE[id]) attrs.state_class = 'total_increasing';
   else if (unit) attrs.state_class = 'measurement';
   if (id === 'sensor.temp_living') attrs.target_temp = 21.5;
+  if (id === 'sensor.price_slots') {
+    // like a real sensor: one attribute per quarter hour, named by the hour ("t13.75" = 13:45)
+    for (let q = 0; q < 96; q++) attrs['t' + q / 4] = Math.round((1 + 0.6 * Math.sin((q / 4 - 8) / 24 * 2 * Math.PI) + 0.1 * Math.sin(q)) * 100) / 100;
+    attrs.currency = 'SEK';
+  }
   if (id === 'sensor.temp_outdoor') {
     // list attributes like a weather forecast / an electricity price list
     const h0 = Math.floor(t / 3600e3) * 3600e3;
@@ -192,6 +198,8 @@ const CONFIGS = [
   { title: "Several Y axes (one per unit)", chart_type: "line", hours_to_show: 24, axes_by_unit: true, entities: ["sensor.temp_living", "sensor.humidity", "sensor.power", "sensor.co2", "sensor.temp_outdoor"] },
   { title: "Named axes", chart_type: "line", hours_to_show: 24, y_axes: { power: { side: "left", label: "Power" } }, entities: ["sensor.temp_living", { entity: "sensor.humidity", axis: "right" }, { entity: "sensor.power", axis: "power" }, { entity: "sensor.co2", axis: "co2" }] },
   { title: "Custom: time from date + hour, value with clouds", chart_type: "area", hours_to_show: 6, show_future: "auto", entities: [{ entity: "sensor.temp_outdoor", attribute: "hourly_raw", attribute_list: "custom", row_time: "date + 'T' + String(hour).padStart(2, '0') + ':00'", row_value: "sun * (1 - row['cloud cover'] / 100)", name: "Sun after clouds", unit: "W" }, { entity: "sensor.temp_outdoor", attribute: "hourly_raw", attribute_list: "custom", row_time: "start + i * HOUR", row_value: "sun", name: "Raw sun, one row per hour from now", unit: "W" }] },
+  { title: "All attributes + pattern t{h}", chart_type: "line", span: "today", entities: [{ entity: "sensor.price_slots", attribute: "*", attribute_list: "custom", row_match: "t{h}", name: "Price", unit: "kr", curve: "step" }] },
+  { title: "JavaScript data generator", chart_type: "bar", span: "today", entities: [{ entity: "sensor.price_slots", name: "Price (JS)", data_generator: "return Object.entries(attributes).filter(([key]) => /^t[\\d.]+$/.test(key)).map(([key, value]) => [today + parseFloat(key.slice(1)) * HOUR, value]);" }] },
   { title: "Outline style", chart_type: "line", hours_to_show: 48, color_by_threshold: true, threshold_style: "outline", thresholds: [{ value: 2, color: "#4361ee", direction: "below", label: "Cold" }, { value: 6, color: "#ef476f", label: "Warm" }], entities: [{ entity: "sensor.temp_outdoor", color: "#06d6a0", line_width: 2.5 }, { entity: "sensor.temp_outdoor", name: "Recolored", offset: -6, threshold_style: "color", color: "#06d6a0" }] },
   { title: "Outline bars", chart_type: "bar", hours_to_show: 24, period: "hour", color_by_threshold: true, threshold_style: "outline", threshold_outline_width: 2, thresholds: [{ value: 1000, color: "#ef476f", label: "High" }], entities: [{ entity: "sensor.power", color: "#4cc9f0" }] },
   { title: "Gauge with below thresholds", chart_type: "gauge", height: 160, thresholds: [{ value: 70, color: "#ffb703", direction: "below" }, { value: 20, color: "#ef476f", direction: "below" }], gauge: { min: 0, max: 100 }, entities: ["sensor.battery"] },

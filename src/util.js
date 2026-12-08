@@ -387,6 +387,16 @@ function parseJsonish(v) {
   try { return JSON.parse(s); } catch (e) { return v; }
 }
 
+/** Attributes that describe the entity rather than hold data; left out of "all attributes" ('*'). */
+const ATTR_META = ['friendly_name', 'icon', 'entity_picture', 'unit_of_measurement', 'device_class', 'state_class', 'supported_features', 'attribution', 'restored', 'editable', 'last_reset', 'options'];
+
+/** All of an entity's data attributes as one object (attribute: '*'), each attribute a row with key and value. */
+function allAttrs(attrs) {
+  const out = {};
+  for (const k of Object.keys(attrs)) if (!ATTR_META.includes(k)) out[k] = attrs[k];
+  return out;
+}
+
 /** Split an attribute path into keys: "a.b", "a[0].b", "a['x y']", "a[].b" ("[]" is the same as "[*]"). */
 function attrTokens(path) {
   return String(path)
@@ -410,6 +420,7 @@ function attrIndex(list, k) {
 function getAttr(attrs, path) {
   if (!attrs || path == null || path === '') return undefined;
   if (Object.prototype.hasOwnProperty.call(attrs, path)) return attrs[path];
+  if (path === '*') return allAttrs(attrs);
   const keys = attrTokens(path);
   let cur = attrs;
   for (let n = 0; n < keys.length; n++) {
@@ -624,7 +635,8 @@ const JS_RESERVED = new Set(('break case catch class const continue debugger def
 function rowExpr(expr, row, vars) {
   const obj = row != null && typeof row === 'object' && !Array.isArray(row) ? row : {};
   const own = Object.keys(obj).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k) && !(k in vars));
-  const names = Object.keys(vars).concat(own);
+  const vnames = Object.keys(vars).filter((k) => /^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k));
+  const names = vnames.concat(own);
   const sig = expr + '\u0000' + names.join(',');
   let fn = ROW_EXPR_CACHE.get(sig);
   if (fn === undefined) {
@@ -640,15 +652,56 @@ function rowExpr(expr, row, vars) {
   }
   if (!fn) return undefined;
   try {
-    return fn(...Object.keys(vars).map((k) => vars[k]), ...own.map((k) => obj[k]));
+    return fn(...vnames.map((k) => vars[k]), ...own.map((k) => obj[k]));
   } catch (e) {
     return undefined;
   }
 }
 
+const ROW_MATCH_CACHE = new Map();
+
+/** A row pattern as a RegExp. "t{h}" style: {name} captures a part, everything else is literal, the whole text must match.
+ *  Anything else is a regular expression ("^t(?<h>[\d.]+)$", or "/…/i" with flags). Null when empty or invalid. */
+function rowMatcher(p) {
+  if (p == null || String(p).trim() === '') return null;
+  p = String(p).trim();
+  if (ROW_MATCH_CACHE.has(p)) return ROW_MATCH_CACHE.get(p);
+  let re = null;
+  try {
+    if (/\{[A-Za-z_$][\w$]*\}/.test(p)) {
+      const src = p.split(/(\{[A-Za-z_$][\w$]*\})/).map((x) => (/^\{.+\}$/.test(x) ? `(?<${x.slice(1, -1)}>.+?)` : x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('');
+      re = new RegExp(`^${src}$`);
+    } else {
+      const sl = p.match(/^\/(.+)\/([a-z]*)$/);
+      re = sl ? new RegExp(sl[1], sl[2]) : new RegExp(p);
+    }
+  } catch (e) {
+    if (!ROW_EXPR_WARNED.has(p)) { ROW_EXPR_WARNED.add(p); console.warn('nightgraph-card: cannot read pattern', p, e.message); }
+    re = null;
+  }
+  ROW_MATCH_CACHE.set(p, re);
+  return re;
+}
+
+/** Names a row pattern captures (for the editor's buttons). */
+function rowMatchNames(p) {
+  const re = rowMatcher(p);
+  if (!re) return [];
+  const names = [...re.source.matchAll(/\(\?<([A-Za-z_$][\w$]*)>/g)].map((x) => x[1]);
+  const groups = new RegExp(re.source + '|').exec('').length - 1;
+  return names.length ? names : Array.from({ length: groups }, (_, i) => `g${i + 1}`);
+}
+
+/** A captured text as a number when it is one ("13.75", "13,75"), else the text. */
+function capturedValue(x) {
+  if (x == null) return x;
+  const t = String(x).trim();
+  return /^[-+]?(\d+([.,]\d*)?|[.,]\d+)$/.test(t) ? parseFloat(t.replace(',', '.')) : x;
+}
+
 /** A list attribute drawn with the user's own time and value per row.
  *  timeExpr / valueExpr empty mean automatic (a known key; rows without time are laid out by `spacing`). */
-function attrCustomSeries(raw, timeExpr, valueExpr, spacing) {
+function attrCustomSeries(raw, timeExpr, valueExpr, spacing, match, matchKey) {
   raw = parseJsonish(raw);
   if (raw == null || typeof raw !== 'object') return [];
   // a {key: value} object becomes rows of {key, value}
@@ -657,11 +710,37 @@ function attrCustomSeries(raw, timeExpr, valueExpr, spacing) {
   const sp = spacing || { start: now, step: HOUR };
   const base = { now, start: sp.start, today: startOfDay(now), MIN, HOUR, DAY, rows };
   const out = [];
-  rows.forEach((row, i) => {
-    const vars = { ...base, row, i, value: row != null && typeof row === 'object' ? row.value : row };
+  const re = rowMatcher(match);
+  let n = -1;
+  rows.forEach((row, ri) => {
+    const isObj = row != null && typeof row === 'object' && !Array.isArray(row);
+    // optional pattern: rows that don't match are skipped; captured parts become variables
+    const parts = {};
+    if (re) {
+      const subject = isObj
+        ? (matchKey ? getAttr(row, matchKey) : row.key !== undefined ? row.key : getAttr(row, attrTimeKey(row)))
+        : Array.isArray(row) ? row[0] : row;
+      const mm = subject == null ? null : String(subject).match(re);
+      if (!mm) return;
+      if (mm.groups) for (const g of Object.keys(mm.groups)) parts[g] = capturedValue(mm.groups[g]);
+      mm.slice(1).forEach((x, gi) => { parts[`g${gi + 1}`] = capturedValue(x); });
+      parts.match = mm;
+    }
+    n++;
+    const i = re ? n : ri;
+    const vars = { ...base, row, i, value: isObj ? row.value : row, ...parts };
     let t;
+    // parts named date / h / m / s make the time on their own
+    const P = (...ks) => { for (const k of ks) if (parts[k] != null && parts[k] !== '') return parts[k]; return null; };
+    const ph = P('h', 'hour', 'hours');
+    const pm = P('m', 'min', 'minute', 'minutes');
+    const ps = P('s', 'sec', 'second', 'seconds');
+    const pd = P('date', 'day');
     if (timeExpr != null && String(timeExpr).trim() !== '') {
       t = attrTime(rowExpr(timeExpr, row, vars));
+    } else if (ph != null || pm != null || pd != null) {
+      const d0 = pd != null ? attrTime(pd) : base.today;
+      t = d0 == null ? null : startOfDay(d0) + (+ph || 0) * HOUR + (+pm || 0) * MIN + (+ps || 0) * 1000;
     } else {
       const tk = row && typeof row === 'object' && !Array.isArray(row) ? attrTimeKey(row) : null;
       t = tk ? attrTime(getAttr(row, tk)) : Array.isArray(row) ? attrTime(row[0]) : sp.start + i * sp.step;
@@ -678,6 +757,50 @@ function attrCustomSeries(raw, timeExpr, valueExpr, spacing) {
     if (t != null) out.push([t, v]);
   });
   return out.sort((a, b) => a[0] - b[0]);
+}
+
+/* ---- data_generator: the user's own JavaScript that returns the points ---- */
+
+const GEN_CACHE = new Map();
+
+/** Run a data generator. The code gets entity, attributes, hass, now, today, start (this hour), MIN, HOUR, DAY
+ *  and returns a list of points: [time, value], {time, value}, {x, y} or {t, v}; time as ms, seconds or a date string.
+ *  Code without "return" is taken as one expression. Returns {points, error}. */
+function runGenerator(code, entity, hass) {
+  const src = String(code || '').trim();
+  if (!src) return { points: [], error: null };
+  let fn = GEN_CACHE.get(src);
+  if (fn === undefined) {
+    try {
+      // eslint-disable-next-line no-new-func
+      fn = new Function('entity', 'attributes', 'hass', 'now', 'today', 'start', 'MIN', 'HOUR', 'DAY', /\breturn\b/.test(src) ? src : `return (${src});`);
+    } catch (e) {
+      return { points: [], error: e.message };
+    }
+    if (GEN_CACHE.size > 100) GEN_CACHE.clear();
+    GEN_CACHE.set(src, fn);
+  }
+  const now = Date.now();
+  let res;
+  try {
+    res = fn(entity, (entity && entity.attributes) || {}, hass, now, startOfDay(now), rowSpacing().start, MIN, HOUR, DAY);
+  } catch (e) {
+    return { points: [], error: e.message };
+  }
+  if (res && !Array.isArray(res) && typeof res === 'object') res = Object.entries(res); // {time: value}
+  if (!Array.isArray(res)) return { points: [], error: 'The code must return a list of [time, value].' };
+  const out = [];
+  for (const p of res) {
+    let t;
+    let v;
+    if (Array.isArray(p)) { t = p[0]; v = p[1]; } else if (p && typeof p === 'object') {
+      t = p.time !== undefined ? p.time : p.x !== undefined ? p.x : p.t;
+      v = p.value !== undefined ? p.value : p.y !== undefined ? p.y : p.v;
+    } else continue;
+    const tm = attrTime(t);
+    if (tm != null) out.push([tm, typeof v === 'boolean' ? (v ? 1 : 0) : looseNumber(v)]);
+  }
+  return { points: out.sort((a, b) => a[0] - b[0]), error: null };
 }
 
 /** Y axes per unit (axes_by_unit): the first unit gets the left axis, the second the right one,

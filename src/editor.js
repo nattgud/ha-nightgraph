@@ -15,6 +15,13 @@ const ICONS = {
 };
 const TYPE_LABELS = { line: 'Line', area: 'Area', bar: 'Bar', sparkline: 'Sparkline', gauge: 'Gauge', pie: 'Pie', donut: 'Donut', heatmap: 'Heatmap' };
 
+/** Starting point for the JavaScript data field: one point per attribute named like "t13.75" (13:45 today). */
+const GEN_TEMPLATE = `// Return a list of [time, value].
+// Example: attributes named t13.75 hold the value for 13:45 today.
+return Object.entries(attributes)
+  .filter(([key]) => /^t[\\d.]+$/.test(key))
+  .map(([key, value]) => [today + parseFloat(key.slice(1)) * HOUR, value]);`;
+
 const OPT = {
   span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year']],
   source: [['history', 'History (recorder states)'], ['statistics', 'Long-term statistics']],
@@ -65,7 +72,16 @@ input:focus, select:focus { outline: none; border-color: var(--ng-accent); }
 .ent-h .nm { flex: 1; min-width: 0; }
 .ent-h .nm b { display: block; font-weight: 500; font-size: 14px; color: var(--primary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ent-h .nm small { color: var(--secondary-text-color); font-size: 12px; }
-.ent-b { padding: 4px 12px 14px; border-top: 1px solid var(--divider-color, #444); }
+.ent-b { padding: 12px 12px 6px; border-top: 1px solid var(--divider-color, #444); }
+.ent-b > .grid { margin-bottom: 10px; }
+.sec { border-top: 1px solid var(--divider-color, #444); }
+.sec-h { display: flex; align-items: baseline; gap: 8px; width: 100%; background: none; border: none; font: inherit; color: var(--primary-text-color); padding: 10px 2px; cursor: pointer; text-align: left; }
+.sec-h b { font-size: 13px; font-weight: 500; flex: none; }
+.sec-h small { flex: 1; min-width: 0; font-size: 12px; color: var(--secondary-text-color); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-align: right; }
+.sec-h .arr { display: inline-block; width: 10px; color: var(--secondary-text-color); transition: transform .15s; }
+.sec.on .sec-h .arr { transform: rotate(90deg); }
+.sec.on .sec-h small { visibility: hidden; }
+.sec-b { padding: 2px 2px 14px; }
 .add { display: flex; gap: 8px; margin-top: 6px; }
 .add input { flex: 1; }
 .th { display: grid; grid-template-columns: minmax(118px, auto) 1fr 56px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
@@ -82,6 +98,7 @@ class NightGraphCardEditor extends HTMLElement {
     super();
     this._tab = 'chart';
     this._open = new Set([0]);
+    this._secs = new Set();
     this.attachShadow({ mode: 'open' });
     this.shadowRoot.addEventListener('change', (e) => this._onInput(e, false));
     this.shadowRoot.addEventListener('input', (e) => this._onInput(e, true));
@@ -125,12 +142,30 @@ class NightGraphCardEditor extends HTMLElement {
     const first = items.map(parseJsonish).find((x) => x && typeof x === 'object' && !Array.isArray(x));
     return {
       list,
+      isMap: list && !Array.isArray(raw),
       plan,
       first,
       keys: first ? Object.keys(first) : [],
       timeKey: first ? attrTimeKey(first, ec.attribute_time_key) : null,
       valueKey: first ? attrValueKey(first, plan.valueKey) : null,
     };
+  }
+
+  /** Preview of a data generator: its first points, or its error. */
+  _genPreview(ec) {
+    const st = this._hass && this._hass.states[ec.entity];
+    if (!st || ec.data_generator == null) return '';
+    const r = runGenerator(ec.data_generator, st, this._hass);
+    if (r.error) return `<p class="hint" style="color:var(--error-color,#ef476f)">Error: ${esc(r.error)}</p>`;
+    return this._pointsHint(r.points);
+  }
+
+  _pointsHint(pts) {
+    if (!pts.length) return '<p class="hint">Preview: no points.</p>';
+    const L = (this._hass.locale && this._hass.locale.language) || undefined;
+    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
+    return `<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
   }
 
   /** A short preview of the points a list attribute gives: count and the first few. */
@@ -140,9 +175,9 @@ class NightGraphCardEditor extends HTMLElement {
     const raw = getAttr(st.attributes, pl.path);
     const sp = rowSpacing(ec.attribute_interval);
     const pts = pl.mode === 'custom'
-      ? attrCustomSeries(raw, ec.row_time, ec.row_value || pl.rowPath || '', sp)
+      ? attrCustomSeries(raw, ec.row_time, ec.row_value || pl.rowPath || '', sp, ec.row_match, ec.row_match_key)
       : attrSeries(raw, pl.timeKey, pl.valueKey, sp);
-    if (!pts.length) return '<p class="hint">Preview: no points. Check the time of each row.</p>';
+    if (!pts.length) return `<p class="hint">Preview: no points. ${ec.row_match ? 'Check that the pattern matches, and the time of each row.' : 'Check the time of each row.'}</p>`;
     const L = (this._hass.locale && this._hass.locale.language) || undefined;
     const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
     const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
@@ -245,11 +280,19 @@ class NightGraphCardEditor extends HTMLElement {
     if (/^entities\.\d+\.attribute$/.test(p) && el.tagName === 'SELECT') {
       // a new attribute picked from the list: start its list settings fresh, and plot timed rows over time
       const ec = this._c.entities[+p.split('.')[1]];
+      if (ec.attribute === '__js') {
+        delete ec.attribute;
+        if (!ec.data_generator) ec.data_generator = GEN_TEMPLATE;
+      } else {
+        delete ec.data_generator;
+      }
       delete ec.attribute_list;
       delete ec.attribute_value_key;
       delete ec.attribute_time_key;
+      for (const k of ['row_match', 'row_match_key', 'row_value', 'row_time', 'attribute_interval']) delete ec[k];
       const sh = ec.attribute ? this._attrShape(ec) : null;
-      if (sh && sh.plan.rowPath == null && sh.first && sh.timeKey && sh.valueKey) ec.attribute_list = 'series';
+      if (ec.attribute === '*') ec.attribute_list = 'custom';
+      else if (sh && sh.plan.rowPath == null && sh.first && sh.timeKey && sh.valueKey) ec.attribute_list = 'series';
     }
     if (/^entities\.\d+\.(entity|color|name)$/.test(p)) this._updateEntityHeader(+p.split('.')[1]);
     if (t === 'color') {
@@ -269,6 +312,13 @@ class NightGraphCardEditor extends HTMLElement {
     const ents = (c.entities = c.entities || []);
     switch (act) {
       case 'tab': this._tab = el.dataset.v; this._render(); return;
+      case 'sec': {
+        const k = el.dataset.v;
+        if (this._secs.has(k)) this._secs.delete(k);
+        else this._secs.add(k);
+        this._render();
+        return;
+      }
       case 'ins': {
         e.preventDefault();
         const inp = this.shadowRoot.querySelector(`input[data-p="${el.dataset.p}"]`);
@@ -300,6 +350,7 @@ class NightGraphCardEditor extends HTMLElement {
         if (j < 0 || j >= ents.length) return;
         [ents[i], ents[j]] = [ents[j], ents[i]];
         this._open = new Set([j]);
+        this._secs = new Set([...this._secs].map((k) => k.replace(/^\d+/, (n) => (+n === i ? j : +n === j ? i : n))));
         this._emit();
         this._render();
         return;
@@ -308,6 +359,7 @@ class NightGraphCardEditor extends HTMLElement {
         e.stopPropagation();
         ents.splice(i, 1);
         this._open = new Set();
+        this._secs = new Set();
         this._emit();
         this._render();
         return;
@@ -363,6 +415,8 @@ class NightGraphCardEditor extends HTMLElement {
     switch (f.t) {
       case 'html':
         return `<div class="f full">${f.html || ''}</div>`;
+      case 'code':
+        return `<label class="f full"><span>${esc(f.l)}</span><textarea data-p="${f.p}" data-t="text" data-rr="1" rows="8" spellcheck="false" style="font-family:monospace;font-size:12px;width:100%;box-sizing:border-box;resize:vertical">${v == null ? '' : esc(v)}</textarea>${help}</label>`;
       case 'expr':
         // text field with chips that add a row key (or variable) to it
         return `<label class="f full"><span>${esc(f.l)}</span><input type="text" data-p="${f.p}" data-t="text" data-rr="1" value="${v == null ? '' : esc(v)}" placeholder="${esc(f.ph || '')}" spellcheck="false" style="font-family:monospace">${help}</label>${
@@ -395,7 +449,7 @@ class NightGraphCardEditor extends HTMLElement {
           return x == null ? 'empty now' : 'text, no number now';
         };
         const attrs = all.filter((k) => kindOf(k) === '').concat(all.filter((k) => kindOf(k) !== ''));
-        if (v && !attrs.includes(v)) attrs.unshift(v);
+        if (v && v !== '*' && !attrs.includes(v)) attrs.unshift(v);
         const label = (a) => {
           if (!st || !(a in st.attributes)) return a === v && v ? `${a} (path)` : a;
           const k = kindOf(a);
@@ -415,7 +469,8 @@ class NightGraphCardEditor extends HTMLElement {
           }
         }
         if (v && rowOpts.some((o) => o[0] === v)) attrs.splice(attrs.indexOf(v), 1);
-        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}><option value="">State (default)</option>${
+        return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}><option value="">State (default)</option><option value="__js"${f.js ? ' selected' : ''}>JavaScript: write your own (advanced)</option>${
+          all.length > 1 || v === '*' ? `<option value="*"${v === '*' ? ' selected' : ''}>All attributes (one row per attribute)</option>` : ''}${
           attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(label(a))}</option>`).join('')
         }${rowOpts.length ? `<optgroup label="Values in each row of a list">${rowOpts.map(([ov, ol]) => `<option value="${esc(ov)}"${ov === v ? ' selected' : ''}>${esc(ol)}</option>`).join('')}</optgroup>` : ''}</select>${help}</label>`;
       }
@@ -426,6 +481,19 @@ class NightGraphCardEditor extends HTMLElement {
 
   _fields(list) {
     return `<div class="grid">${list.filter((f) => !f.if || f.if()).map((f) => this._field(f)).join('')}</div>`;
+  }
+
+  // A section that opens and closes. Closed it shows what is set inside.
+  _sec(key, title, summary, list) {
+    const vis = list.filter((f) => !f.if || f.if());
+    if (!vis.length) return '';
+    const open = this._secs.has(key);
+    let sum = summary;
+    if (sum == null) {
+      const set = vis.filter((f) => f.p && f.t !== 'html' && getPath(this._c, f.p) != null && getPath(this._c, f.p) !== '').map((f) => f.l);
+      sum = set.length ? set.join(', ') : 'Default';
+    }
+    return `<div class="sec${open ? ' on' : ''}"><button class="sec-h" data-act="sec" data-v="${esc(key)}"><span class="arr">›</span><b>${esc(title)}</b><small>${esc(sum)}</small></button>${open ? `<div class="sec-b">${this._fields(vis)}</div>` : ''}</div>`;
   }
 
   /* ------------------------------- tabs -------------------------------- */
@@ -515,8 +583,16 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('color'), l: 'Color', t: 'color', def: PALETTE[i % PALETTE.length] },
           { p: P('type'), l: 'Draw as', t: 'select', o: OPT.series_type, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
           { p: P('axis'), l: 'Y axis', t: 'select', o: this._axisOpts(i), rr: true, if: () => ['line', 'area', 'bar'].includes(type), h: ec.axis && !['left', 'right'].includes(ec.axis) ? 'Set its range and title under "Axes & colors".' : '' },
-          { p: P('attribute'), l: 'Data from attribute', t: 'attr', entity: ec.entity, rr: true, h: ec.attribute && this._stats() ? 'Attributes always use history, since long-term statistics have no attributes.' : '' },
-          { p: P('attribute'), l: 'Attribute path (advanced)', t: 'text', ph: 'e.g. forecast[0].temperature', rr: true, if: () => !!ec.attribute, h: 'Reach into lists and objects with dots or [index]. [-1] is the last item.' },
+        ]);
+        const srcSum = ec.data_generator != null ? 'JavaScript'
+          : ec.attribute === '*' ? `All attributes${ec.row_match ? ' · ' + ec.row_match : ''}`
+          : ec.attribute ? `Attribute: ${ec.attribute}${ec.attribute_list ? ' · ' + ec.attribute_list : ''}`
+          : 'Entity state';
+        html += this._sec(`${i}:data`, 'Data source', srcSum, [
+          { p: P('attribute'), l: 'Data from', t: 'attr', entity: ec.entity, js: ec.data_generator != null, rr: true, h: ec.attribute && this._stats() ? 'Attributes use history (statistics have no attributes).' : '' },
+          { p: P('attribute'), l: 'Attribute path', t: 'text', ph: 'e.g. forecast[0].temperature', rr: true, if: () => !!ec.attribute, h: 'Dots and [index] reach into lists; [-1] is the last item.' },
+          { p: P('data_generator'), l: 'JavaScript', t: 'code', if: () => ec.data_generator != null, h: 'Return [[time, value], …]. Available: entity, attributes, hass, now, today, start, MIN, HOUR, DAY.' },
+          { t: 'html', p: '', if: () => ec.data_generator != null, html: this._genPreview(ec) },
           ...(() => {
             if (!ec.attribute) return [];
             const sh = this._attrShape(ec);
@@ -526,34 +602,44 @@ class NightGraphCardEditor extends HTMLElement {
             const series = pl.mode === 'series';
             const custom = pl.mode === 'custom';
             const ident = (k) => (/^[A-Za-z_$][\w$]*$/.test(k) && !JS_RESERVED.has(k) ? k : `row['${k.replace(/'/g, "\\'")}']`);
-            const keyToks = sh.keys.map(ident);
+            const keyToks = (sh.isMap && !sh.first ? ['key', 'value'] : sh.keys.map(ident)).concat(custom ? rowMatchNames(ec.row_match) : []);
             return [
               { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['custom', 'Custom: choose time and value yourself'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
               { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => !custom && (sh.keys.length > 0 || !!ec.attribute_value_key) },
-              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series && !custom, h: series && !sh.timeKey ? 'No time found in the rows, so they are laid out from now: one row per interval below. Pick a key here if one holds the time.' : '' },
-              { p: P('row_value'), l: 'Value of each row', t: 'expr', toks: keyToks, ph: `auto (${pl.rowPath || sh.valueKey || 'value'})`, if: () => custom, h: 'A key from the row, or math with keys, e.g. sun / 1000 or (price + fee) * 1.25.' },
-              { p: P('row_time'), l: 'Time of each row', t: 'expr', toks: keyToks.concat(['i', 'today', 'start', 'HOUR', 'DAY']), ph: sh.timeKey ? `auto (${sh.timeKey})` : 'auto: one row per interval from now', if: () => custom, h: "A key holding a date, or build one: date + ' ' + hour + ':00', today + hour * HOUR, start + i * HOUR. (i = row number, today = midnight, start = this hour.)" },
-              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => (series && !sh.timeKey) || (custom && !sh.timeKey && !ec.row_time), h: 'The first row is the current hour (or interval). E.g. 15min, 1h, 1d.' },
+              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series && !custom, h: series && !sh.timeKey ? 'No time found: rows are laid out from now, one per interval.' : '' },
+              { p: P('row_match'), l: 'Pattern (optional)', t: 'text', ph: sh.isMap && !sh.first ? 'e.g. t{h}' : 'e.g. {date}T{h}:{m}', rr: true, if: () => custom, h: `Matched against ${sh.isMap && !sh.first ? 'each name' : 'each row'}. t{h} reads t13.75 as h = 13.75; h, m and date give the time. Regex works too.` },
+              { p: P('row_match_key'), l: 'Match the pattern against', t: 'select', o: [['', `Auto (${sh.isMap && !sh.first ? 'key' : sh.timeKey || 'key'})`]].concat(sh.keys.map((k) => [k, k])), if: () => custom && !!ec.row_match && sh.keys.length > 0 },
+              { p: P('row_value'), l: 'Value of each row', t: 'expr', toks: keyToks, ph: `auto (${pl.rowPath || sh.valueKey || 'value'})`, if: () => custom, h: 'A key, or math: sun / 1000' },
+              { p: P('row_time'), l: 'Time of each row', t: 'expr', toks: keyToks.concat(['i', 'today', 'start', 'HOUR', 'DAY']), ph: sh.timeKey ? `auto (${sh.timeKey})` : 'auto: one row per interval from now', if: () => custom, h: 'A date key, or e.g. today + hour * HOUR' },
+              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => (series && !sh.timeKey) || (custom && !sh.timeKey && !ec.row_time), h: 'E.g. 15min, 1h, 1d.' },
               { t: 'html', p: '', if: () => series || custom, html: this._attrPreview(ec, pl) },
             ];
           })(),
+        ]);
+        html += this._sec(`${i}:values`, 'Values', null, [
           { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },
           { p: P('aggregate'), l: 'Aggregate', t: 'select', o: [['', 'Same as chart']].concat(OPT.aggregate.slice(1)), if: () => !this._stats() && (sType === 'bar' || type === 'heatmap') },
           { p: P('unit'), l: 'Unit', t: 'text', ph: (st && st.attributes.unit_of_measurement) || '' },
           { p: P('decimals'), l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
           { p: P('multiply'), l: 'Multiply by', t: 'number', ph: '1' },
           { p: P('offset'), l: 'Add offset', t: 'number', ph: '0' },
+          { p: P('invert'), l: 'Invert sign', t: 'bool' },
+          { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
+          { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
+        ]);
+        html += this._sec(`${i}:style`, 'Line style', null, [
           { p: P('curve'), l: 'Line curve', t: 'select', o: [['', 'Same as chart']].concat(OPT.curve), if: () => time && sType !== 'bar' },
           { p: P('line_width'), l: 'Line width', t: 'number', min: 0, max: 10, step: 0.5, ph: String(this._val('line_width')), if: () => time && sType !== 'bar' },
           { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
+          { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
+          { p: P('show_points'), l: 'Show points', t: 'bool', if: () => time && sType !== 'bar' },
+        ]);
+        html += this._sec(`${i}:thr`, 'Thresholds', null, [
           { p: P('threshold_style'), l: 'Threshold style', t: 'select', o: [['', 'Same as chart'], ['color', 'Recolor the line'], ['outline', 'Outline around the line']], if: () => (this._c.thresholds || []).length > 0 && this._val('color_by_threshold') && ['line', 'area', 'bar', 'sparkline'].includes(type), rr: true },
           { p: P('threshold_outline_width'), l: 'Outline width (px)', t: 'number', min: 0.5, max: 10, step: 0.5, ph: String(this._val('threshold_outline_width') ?? 1.5), if: () => (this._c.thresholds || []).length > 0 && this._val('color_by_threshold') && (getPath(this._c, P('threshold_style')) || this._val('threshold_style')) === 'outline' },
           { p: P('threshold_strength'), l:'Threshold color strength (%)', t: 'number', min: 0, max: 100, step: 5, ph: String(this._val('threshold_strength') ?? 100), if: () => (this._c.thresholds || []).length > 0 && (type === 'gauge' || this._val('color_by_threshold')) },
-          { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
-          { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
-          { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
-          { p: P('show_points'), l: 'Show points', t: 'bool', if: () => time && sType !== 'bar' },
-          { p: P('invert'), l: 'Invert sign', t: 'bool' },
+        ]);
+        html += this._sec(`${i}:vis`, 'Visibility', null, [
           { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
           { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
           { p: P('hidden'), l: 'Hidden', t: 'bool' },

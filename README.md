@@ -182,6 +182,8 @@ entities:
 | `attribute_list` | How a list or object attribute becomes a value: `mean` (default), `min`, `max`, `sum`, `median`, `first`, `last`, `count`, `series`, or `custom` (you choose each row's time and value, see [Custom rows](#custom-rows)). With `series`, the whole list is drawn as a time series. Each item needs a time and a value, for example a price list or a weather forecast. Use `show_future` to see the points after now |
 | `attribute_value_key` | Which key in each list item to use as the value, e.g. `temperature`. Detected automatically when left out (`value`, `price`, `temperature`, `state`… or the first numeric key) |
 | `row_time` / `row_value` | With `attribute_list: custom`: what each row's time and value are. Use a key, or an expression built from keys. See [Custom rows](#custom-rows) |
+| `row_match` / `row_match_key` | With `attribute_list: custom`: a pattern that picks parts out of each row, e.g. `t{h}` on attribute names like `t13.75`. See [Attribute names as keys](#attribute-names-as-keys) |
+| `data_generator` | JavaScript that returns the points itself. See [JavaScript data](#javascript-data) |
 | `attribute_interval` | Time between rows when the rows have no time of their own. The first row is the current hour (or interval), the next one is one interval later, and so on. Default `1h`; e.g. `15min`, `1d` |
 | `attribute_time_key` | Which key in each list item holds the time in `series` mode, e.g. `datetime`. Detected automatically when left out (`datetime`, `start`, `time`, `timestamp`…) |
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
@@ -258,6 +260,48 @@ The visual editor has buttons for every key in the rows. A preview below the fie
 ```
 
 The expressions are JavaScript and run in your browser, like the rest of the card.
+
+### Attribute names as keys
+
+Some sensors keep one attribute per time slot, e.g. `t13.75: 1.42` for 13:45. Set `attribute: "*"` to read every attribute of the entity as a row with `key` (the attribute's name) and `value`. Then add `row_match`, a pattern that picks parts out of each name:
+
+- Write `{name}` where a part is: `t{h}` reads `t13.75` as `h = 13.75`. Everything else must match exactly.
+- Or write a regular expression with groups, e.g. `^t(?<h>[\d.]+)$` (numbered groups are `g1`, `g2`…).
+- Rows that don't match are left out, so other attributes such as `currency` are skipped.
+- Parts named `h`/`hour`, `m`/`min`, `s`/`sec` and `date`/`day` make the time on their own (today when there is no date). Any part can also be used in `row_time` and `row_value`.
+- `row_match_key` matches the pattern against another key of each row instead of the name.
+
+```yaml
+- entity: sensor.price_slots
+  attribute: "*"
+  attribute_list: custom
+  row_match: "t{h}"
+```
+
+In the visual editor, pick **All attributes** under *Data source* and type the pattern. The preview shows the points it gives.
+
+### JavaScript data
+
+For full control, pick **JavaScript** under *Data source* (or set `data_generator`). The code returns the points; it runs in your browser every time the card draws. These names are available:
+
+| Name | Meaning |
+|---|---|
+| `entity` | The entity's state object |
+| `attributes` | Its attributes |
+| `hass` | The whole Home Assistant object |
+| `now`, `today`, `start` | Now, midnight today, start of this hour (ms) |
+| `MIN`, `HOUR`, `DAY` | Durations in ms |
+
+Return a list of `[time, value]`, `{time, value}` or `{x, y}`, or an object `{time: value}`. A time can be ms, seconds or a date text. Code without `return` is read as one expression.
+
+```yaml
+- entity: sensor.price_slots
+  type: bar
+  data_generator: |
+    return Object.entries(attributes)
+      .filter(([key]) => /^t[\d.]+$/.test(key))
+      .map(([key, value]) => [today + parseFloat(key.slice(1)) * HOUR, value]);
+```
 
 ### Several Y axes
 
