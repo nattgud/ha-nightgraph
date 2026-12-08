@@ -88,6 +88,18 @@ entities:
 ```
 
 ```yaml
+# Battery: red at or below 20 %, yellow at or below 50 %
+type: custom:nightgraph-card
+chart_type: line
+color_by_threshold: true
+thresholds:
+  - { value: 50, color: "#ffb703", direction: below }
+  - { value: 20, color: "#ef476f", direction: below, label: Low }
+entities:
+  - sensor.phone_battery
+```
+
+```yaml
 # Two weeks of outdoor temperature by hour of day
 type: custom:nightgraph-card
 title: Outdoor temperature
@@ -122,7 +134,7 @@ entities:
 | `fill_opacity` | | Area fill opacity (0–1) |
 | `bar_width` / `bar_radius` | `0.78` / auto | Bar width as a fraction of its slot, and corner radius |
 | `decimals` | auto | Decimals for all values |
-| `thresholds` | | List of `{value, color, label}` |
+| `thresholds` | | List of `{value, color, label, direction}`. `direction`: `above` (default, color applies at or above the value) or `below` (at or below) |
 | `color_by_threshold` | `false` | Color lines, bars and heatmaps by threshold |
 | `threshold_strength` | `100` | How strongly threshold colors apply, in percent (0 = entity color, 100 = full threshold color). Can be set per entity. |
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |

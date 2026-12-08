@@ -287,29 +287,30 @@ class NGChart {
     const ths = (o.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
     if (ths.length && show.threshold_bands && axes.left.used) {
       const ax = axes.left;
-      for (let i = 0; i < ths.length; i++) {
-        const yA = clamp(Y(ax, ths[i].value), plot.t, plot.b);
-        const yB = i + 1 < ths.length ? clamp(Y(ax, ths[i + 1].value), plot.t, plot.b) : plot.t;
-        ctx.fillStyle = rgba(ths[i].color, 0.08);
+      for (const [a, b, th] of thresholdSpans(ths, ax.min, ax.max)) {
+        if (!th) continue;
+        const yA = clamp(Y(ax, a), plot.t, plot.b);
+        const yB = clamp(Y(ax, b), plot.t, plot.b);
+        ctx.fillStyle = rgba(th.color, 0.08);
         ctx.fillRect(plot.l, yB, plot.w, yA - yB);
       }
     }
 
+    // Vertical gradient with hard color changes at the threshold values (above or below).
     const thGradient = (ax, base, alphaTop, alphaBottom, strength = 1) => {
       const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
-      const stops = [[0, base]];
-      for (const th of ths) {
-        const f = clamp((th.value - ax.min) / (ax.max - ax.min), 0, 1);
-        stops.push([f, strength >= 1 ? th.color : mixColor(base, th.color, strength)]);
+      const range = ax.max - ax.min || 1;
+      const al = (f) => (alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f);
+      const colOf = (th) => (!th ? base : strength >= 1 ? th.color : mixColor(base, th.color, strength));
+      const spans = thresholdSpans(ths, ax.min, ax.max);
+      if (!spans.length) spans.push([ax.min, ax.max, thresholdMatch(ths, ax.min)]);
+      for (const [a, b, th] of spans) {
+        const fa = clamp((a - ax.min) / range, 0, 1);
+        const fb = clamp((b - ax.min) / range, 0, 1);
+        const col = colOf(th);
+        g.addColorStop(fa, rgba(col, al(fa)));
+        g.addColorStop(fb, rgba(col, al(fb)));
       }
-      let prev = base;
-      for (let i = 0; i < stops.length; i++) {
-        const [f, col] = stops[i];
-        if (i > 0) g.addColorStop(f, rgba(prev, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
-        g.addColorStop(f, rgba(col, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
-        prev = col;
-      }
-      g.addColorStop(1, rgba(prev, alphaBottom == null ? 1 : alphaTop));
       return g;
     };
 
@@ -456,7 +457,7 @@ class NGChart {
           ctx.fillStyle = th.color;
           ctx.textAlign = 'right';
           ctx.textBaseline = 'bottom';
-          ctx.fillText(th.label, plot.r - 4, y - 2);
+          ctx.fillText(th.direction === 'below' ? '▼ ' + th.label : th.label, plot.r - 4, y - 2);
         }
       }
       ctx.restore();
@@ -830,18 +831,14 @@ class NGChart {
       ctx.lineWidth = th;
       // track
       if (ths.length && g.show_segments !== false) {
-        for (let k = 0; k < ths.length; k++) {
-          const fa = clamp((ths[k].value - min) / (max - min || 1), 0, 1);
-          const fb = k + 1 < ths.length ? clamp((ths[k + 1].value - min) / (max - min || 1), 0, 1) : 1;
-          if (k === 0 && fa > 0) {
-            ctx.strokeStyle = rgba(T.grid, 1);
-            ctx.beginPath();
-            ctx.arc(cx, cy, R, a0, a0 + (a1 - a0) * fa);
-            ctx.stroke();
-          }
-          ctx.strokeStyle = rgba(ths[k].color, 0.3);
+        const lo = Math.min(min, max);
+        const hi = Math.max(min, max);
+        for (const [a, b, thk] of thresholdSpans(ths, lo, hi)) {
+          const fa = clamp((a - min) / (max - min || 1), 0, 1);
+          const fb = clamp((b - min) / (max - min || 1), 0, 1);
+          ctx.strokeStyle = thk ? rgba(thk.color, 0.3) : rgba(T.grid, 1);
           ctx.beginPath();
-          ctx.arc(cx, cy, R, a0 + (a1 - a0) * fa, a0 + (a1 - a0) * fb);
+          ctx.arc(cx, cy, R, a0 + (a1 - a0) * Math.min(fa, fb), a0 + (a1 - a0) * Math.max(fa, fb));
           ctx.stroke();
         }
       } else {

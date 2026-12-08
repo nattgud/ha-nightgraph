@@ -68,7 +68,8 @@ input:focus, select:focus { outline: none; border-color: var(--ng-accent); }
 .ent-b { padding: 4px 12px 14px; border-top: 1px solid var(--divider-color, #444); }
 .add { display: flex; gap: 8px; margin-top: 6px; }
 .add input { flex: 1; }
-.th { display: grid; grid-template-columns: 1fr 70px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.th { display: grid; grid-template-columns: minmax(118px, auto) 1fr 56px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+@media (max-width: 460px) { .th { grid-template-columns: 1fr 1fr 56px auto; } .th input[type=text] { grid-column: 1 / -2; grid-row: 2; } }
 .th input[type=color] { padding: 2px; cursor: pointer; }
 .hint { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; line-height: 1.4; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
@@ -438,9 +439,14 @@ class NightGraphCardEditor extends HTMLElement {
     }
     if (type !== 'pie' && type !== 'donut') {
       html += '<div class="h">Thresholds</div>';
-      html += '<p class="hint">Values at or above a threshold use its color (gauge arcs, heatmap, and lines/bars when "color by threshold" is on).</p>';
+      html += '<p class="hint">Choose per threshold whether its color applies to values <b>at or above</b> (▲) or <b>at or below</b> (▼) the value. Used by gauge arcs, heatmaps, and lines/bars when "color by threshold" is on.</p>';
       (this._c.thresholds || []).forEach((th, i) => {
+        const below = /^(below|under|down|lt|lte|<=?)$/i.test(String(th.direction || '').trim());
         html += `<div class="th">
+          <select data-p="thresholds.${i}.direction" data-t="select" title="Color values above or below this threshold">
+            <option value=""${below ? '' : ' selected'}>▲ At or above</option>
+            <option value="below"${below ? ' selected' : ''}>▼ At or below</option>
+          </select>
           <input type="number" step="any" data-p="thresholds.${i}.value" data-t="number" value="${esc(th.value)}" placeholder="Value">
           <input type="color" data-p="thresholds.${i}.color" data-t="color" value="${toHex(resolveColor(this, th.color, '#ef476f'))}">
           <input type="text" data-p="thresholds.${i}.label" data-t="text" value="${esc(th.label || '')}" placeholder="Label (optional)">

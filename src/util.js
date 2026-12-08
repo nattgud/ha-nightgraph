@@ -125,13 +125,42 @@ function toHex(c) {
   return '#' + p.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
-/** Pick the threshold color for a value (highest threshold whose value <= v).
+/** The threshold that applies to a value, or null.
+ *  direction "above" (default): applies when v >= value; the highest such threshold wins.
+ *  direction "below": applies when v <= value; the lowest such threshold wins.
+ *  If one of each applies, the one closest to v wins. */
+function thresholdMatch(thresholds, v) {
+  if (!thresholds || !isNum(v)) return null;
+  let up = null;
+  let down = null;
+  for (const th of thresholds) {
+    if (th.direction === 'below') {
+      if (v <= th.value && (!down || th.value < down.value)) down = th;
+    } else if (v >= th.value && (!up || th.value >= up.value)) up = th;
+  }
+  if (up && down) return v - up.value <= down.value - v ? up : down;
+  return up || down;
+}
+
+/** Pick the threshold color for a value, or base when no threshold applies.
  *  strength (0..1) blends from the base color (0) to the full threshold color (1). */
 function thresholdColor(thresholds, v, base, strength = 1) {
-  let col = base;
-  if (!thresholds || !isNum(v)) return col;
-  for (const th of thresholds) if (v >= th.value) col = th.color;
-  return col === base || strength >= 1 ? col : mixColor(base, col, clamp(strength, 0, 1));
+  const th = thresholdMatch(thresholds, v);
+  if (!th) return base;
+  return strength >= 1 ? th.color : mixColor(base, th.color, clamp(strength, 0, 1));
+}
+
+/** Split [lo, hi] at the threshold values: [[a, b, threshold|null], ...]. */
+function thresholdSpans(thresholds, lo, hi) {
+  if (!(hi > lo)) return [];
+  const pts = [lo, hi];
+  for (const th of thresholds || []) if (th.value > lo && th.value < hi) pts.push(th.value);
+  pts.sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (pts[i + 1] > pts[i]) out.push([pts[i], pts[i + 1], thresholdMatch(thresholds, (pts[i] + pts[i + 1]) / 2)]);
+  }
+  return out;
 }
 
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */

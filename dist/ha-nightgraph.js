@@ -1,7 +1,7 @@
-/*! NightGraph v1.1.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.2.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.1.0';
+const NG_VERSION = '1.2.0';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -130,13 +130,42 @@ function toHex(c) {
   return '#' + p.slice(0, 3).map((v) => v.toString(16).padStart(2, '0')).join('');
 }
 
-/** Pick the threshold color for a value (highest threshold whose value <= v).
+/** The threshold that applies to a value, or null.
+ *  direction "above" (default): applies when v >= value; the highest such threshold wins.
+ *  direction "below": applies when v <= value; the lowest such threshold wins.
+ *  If one of each applies, the one closest to v wins. */
+function thresholdMatch(thresholds, v) {
+  if (!thresholds || !isNum(v)) return null;
+  let up = null;
+  let down = null;
+  for (const th of thresholds) {
+    if (th.direction === 'below') {
+      if (v <= th.value && (!down || th.value < down.value)) down = th;
+    } else if (v >= th.value && (!up || th.value >= up.value)) up = th;
+  }
+  if (up && down) return v - up.value <= down.value - v ? up : down;
+  return up || down;
+}
+
+/** Pick the threshold color for a value, or base when no threshold applies.
  *  strength (0..1) blends from the base color (0) to the full threshold color (1). */
 function thresholdColor(thresholds, v, base, strength = 1) {
-  let col = base;
-  if (!thresholds || !isNum(v)) return col;
-  for (const th of thresholds) if (v >= th.value) col = th.color;
-  return col === base || strength >= 1 ? col : mixColor(base, col, clamp(strength, 0, 1));
+  const th = thresholdMatch(thresholds, v);
+  if (!th) return base;
+  return strength >= 1 ? th.color : mixColor(base, th.color, clamp(strength, 0, 1));
+}
+
+/** Split [lo, hi] at the threshold values: [[a, b, threshold|null], ...]. */
+function thresholdSpans(thresholds, lo, hi) {
+  if (!(hi > lo)) return [];
+  const pts = [lo, hi];
+  for (const th of thresholds || []) if (th.value > lo && th.value < hi) pts.push(th.value);
+  pts.sort((a, b) => a - b);
+  const out = [];
+  for (let i = 0; i < pts.length - 1; i++) {
+    if (pts[i + 1] > pts[i]) out.push([pts[i], pts[i + 1], thresholdMatch(thresholds, (pts[i] + pts[i + 1]) / 2)]);
+  }
+  return out;
 }
 
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
@@ -640,29 +669,30 @@ class NGChart {
     const ths = (o.thresholds || []).filter((t) => isNum(t.value)).sort((a, b) => a.value - b.value);
     if (ths.length && show.threshold_bands && axes.left.used) {
       const ax = axes.left;
-      for (let i = 0; i < ths.length; i++) {
-        const yA = clamp(Y(ax, ths[i].value), plot.t, plot.b);
-        const yB = i + 1 < ths.length ? clamp(Y(ax, ths[i + 1].value), plot.t, plot.b) : plot.t;
-        ctx.fillStyle = rgba(ths[i].color, 0.08);
+      for (const [a, b, th] of thresholdSpans(ths, ax.min, ax.max)) {
+        if (!th) continue;
+        const yA = clamp(Y(ax, a), plot.t, plot.b);
+        const yB = clamp(Y(ax, b), plot.t, plot.b);
+        ctx.fillStyle = rgba(th.color, 0.08);
         ctx.fillRect(plot.l, yB, plot.w, yA - yB);
       }
     }
 
+    // Vertical gradient with hard color changes at the threshold values (above or below).
     const thGradient = (ax, base, alphaTop, alphaBottom, strength = 1) => {
       const g = ctx.createLinearGradient(0, plot.b, 0, plot.t);
-      const stops = [[0, base]];
-      for (const th of ths) {
-        const f = clamp((th.value - ax.min) / (ax.max - ax.min), 0, 1);
-        stops.push([f, strength >= 1 ? th.color : mixColor(base, th.color, strength)]);
+      const range = ax.max - ax.min || 1;
+      const al = (f) => (alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f);
+      const colOf = (th) => (!th ? base : strength >= 1 ? th.color : mixColor(base, th.color, strength));
+      const spans = thresholdSpans(ths, ax.min, ax.max);
+      if (!spans.length) spans.push([ax.min, ax.max, thresholdMatch(ths, ax.min)]);
+      for (const [a, b, th] of spans) {
+        const fa = clamp((a - ax.min) / range, 0, 1);
+        const fb = clamp((b - ax.min) / range, 0, 1);
+        const col = colOf(th);
+        g.addColorStop(fa, rgba(col, al(fa)));
+        g.addColorStop(fb, rgba(col, al(fb)));
       }
-      let prev = base;
-      for (let i = 0; i < stops.length; i++) {
-        const [f, col] = stops[i];
-        if (i > 0) g.addColorStop(f, rgba(prev, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
-        g.addColorStop(f, rgba(col, alphaBottom == null ? 1 : alphaBottom + (alphaTop - alphaBottom) * f));
-        prev = col;
-      }
-      g.addColorStop(1, rgba(prev, alphaBottom == null ? 1 : alphaTop));
       return g;
     };
 
@@ -809,7 +839,7 @@ class NGChart {
           ctx.fillStyle = th.color;
           ctx.textAlign = 'right';
           ctx.textBaseline = 'bottom';
-          ctx.fillText(th.label, plot.r - 4, y - 2);
+          ctx.fillText(th.direction === 'below' ? '▼ ' + th.label : th.label, plot.r - 4, y - 2);
         }
       }
       ctx.restore();
@@ -1183,18 +1213,14 @@ class NGChart {
       ctx.lineWidth = th;
       // track
       if (ths.length && g.show_segments !== false) {
-        for (let k = 0; k < ths.length; k++) {
-          const fa = clamp((ths[k].value - min) / (max - min || 1), 0, 1);
-          const fb = k + 1 < ths.length ? clamp((ths[k + 1].value - min) / (max - min || 1), 0, 1) : 1;
-          if (k === 0 && fa > 0) {
-            ctx.strokeStyle = rgba(T.grid, 1);
-            ctx.beginPath();
-            ctx.arc(cx, cy, R, a0, a0 + (a1 - a0) * fa);
-            ctx.stroke();
-          }
-          ctx.strokeStyle = rgba(ths[k].color, 0.3);
+        const lo = Math.min(min, max);
+        const hi = Math.max(min, max);
+        for (const [a, b, thk] of thresholdSpans(ths, lo, hi)) {
+          const fa = clamp((a - min) / (max - min || 1), 0, 1);
+          const fb = clamp((b - min) / (max - min || 1), 0, 1);
+          ctx.strokeStyle = thk ? rgba(thk.color, 0.3) : rgba(T.grid, 1);
           ctx.beginPath();
-          ctx.arc(cx, cy, R, a0 + (a1 - a0) * fa, a0 + (a1 - a0) * fb);
+          ctx.arc(cx, cy, R, a0 + (a1 - a0) * Math.min(fa, fb), a0 + (a1 - a0) * Math.max(fa, fb));
           ctx.stroke();
         }
       } else {
@@ -1893,7 +1919,12 @@ class NightGraphCard extends HTMLElement {
     c.entities = normalizeEntities(config.entities || (config.entity ? [config.entity] : []));
     c.thresholds = (config.thresholds || [])
       .filter((t) => t && t.value !== undefined && t.value !== '' && isFinite(+t.value))
-      .map((t) => ({ ...t, value: +t.value, color: t.color || '#ef476f' }));
+      .map((t) => ({
+        ...t,
+        value: +t.value,
+        color: t.color || '#ef476f',
+        direction: /^(below|under|down|lt|lte|<=?)$/i.test(String(t.direction || '').trim()) ? 'below' : 'above',
+      }));
     this._config = c;
     this._hiddenRuntime.clear();
     this._animateNext = true;
@@ -2526,7 +2557,8 @@ input:focus, select:focus { outline: none; border-color: var(--ng-accent); }
 .ent-b { padding: 4px 12px 14px; border-top: 1px solid var(--divider-color, #444); }
 .add { display: flex; gap: 8px; margin-top: 6px; }
 .add input { flex: 1; }
-.th { display: grid; grid-template-columns: 1fr 70px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+.th { display: grid; grid-template-columns: minmax(118px, auto) 1fr 56px 1.2fr auto; gap: 8px; align-items: center; margin-bottom: 8px; }
+@media (max-width: 460px) { .th { grid-template-columns: 1fr 1fr 56px auto; } .th input[type=text] { grid-column: 1 / -2; grid-row: 2; } }
 .th input[type=color] { padding: 2px; cursor: pointer; }
 .hint { font-size: 12px; color: var(--secondary-text-color); margin: 6px 0 0; line-height: 1.4; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 6px; }
@@ -2896,9 +2928,14 @@ class NightGraphCardEditor extends HTMLElement {
     }
     if (type !== 'pie' && type !== 'donut') {
       html += '<div class="h">Thresholds</div>';
-      html += '<p class="hint">Values at or above a threshold use its color (gauge arcs, heatmap, and lines/bars when "color by threshold" is on).</p>';
+      html += '<p class="hint">Choose per threshold whether its color applies to values <b>at or above</b> (▲) or <b>at or below</b> (▼) the value. Used by gauge arcs, heatmaps, and lines/bars when "color by threshold" is on.</p>';
       (this._c.thresholds || []).forEach((th, i) => {
+        const below = /^(below|under|down|lt|lte|<=?)$/i.test(String(th.direction || '').trim());
         html += `<div class="th">
+          <select data-p="thresholds.${i}.direction" data-t="select" title="Color values above or below this threshold">
+            <option value=""${below ? '' : ' selected'}>▲ At or above</option>
+            <option value="below"${below ? ' selected' : ''}>▼ At or below</option>
+          </select>
           <input type="number" step="any" data-p="thresholds.${i}.value" data-t="number" value="${esc(th.value)}" placeholder="Value">
           <input type="color" data-p="thresholds.${i}.color" data-t="color" value="${toHex(resolveColor(this, th.color, '#ef476f'))}">
           <input type="text" data-p="thresholds.${i}.label" data-t="text" value="${esc(th.label || '')}" placeholder="Label (optional)">

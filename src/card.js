@@ -185,7 +185,12 @@ class NightGraphCard extends HTMLElement {
     c.entities = normalizeEntities(config.entities || (config.entity ? [config.entity] : []));
     c.thresholds = (config.thresholds || [])
       .filter((t) => t && t.value !== undefined && t.value !== '' && isFinite(+t.value))
-      .map((t) => ({ ...t, value: +t.value, color: t.color || '#ef476f' }));
+      .map((t) => ({
+        ...t,
+        value: +t.value,
+        color: t.color || '#ef476f',
+        direction: /^(below|under|down|lt|lte|<=?)$/i.test(String(t.direction || '').trim()) ? 'below' : 'above',
+      }));
     this._config = c;
     this._hiddenRuntime.clear();
     this._animateNext = true;
