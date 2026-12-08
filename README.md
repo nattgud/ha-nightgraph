@@ -14,7 +14,7 @@ Fast, good-looking charts for Home Assistant dashboards. NightGraph draws everyt
 - **Thresholds:** dashed lines with labels, shaded bands, threshold-colored lines/bars/gauges/heatmaps.
 - **Interactive:** hover/tap tooltips, zoom by dragging, scroll wheel or pinch (double-click or double-tap to reset), click the legend to hide series, click a value to open the entity's details.
 - **Live:** new states appear instantly without re-fetching.
-- **Extras:** min/max markers, average lines, min/avg/max in the legend, smooth/linear/step curves, dash patterns, neon glow, attributes as series, multiply/offset/invert transforms, calendar periods (today, this week, last month…).
+- **Extras:** min/max markers, average lines, min/avg/max in the legend, smooth/linear/step curves, dash patterns, neon glow, attributes of any type as series (numbers, text with numbers, lists, objects, JSON strings), multiply/offset/invert transforms, calendar periods (today, this week, last month…).
 - Follows your Home Assistant theme (light and dark).
 
 ## Installation
@@ -174,7 +174,10 @@ entities:
 | `name`, `color`, `unit`, `decimals` | Display overrides. `color` accepts any CSS color or `var(--x)` |
 | `type` | `line`, `area` or `bar`, to mix types in one chart |
 | `axis` | `left` or `right` |
-| `attribute` | Chart an attribute instead of the state, e.g. `current_temperature` on a climate entity. Attributes are always read from the history, also when the chart uses statistics |
+| `attribute` | Chart an attribute instead of the state, e.g. `current_temperature` on a climate entity. Paths into lists and objects work too, see [Attributes](#attributes). Attributes are always read from the history, also when the chart uses statistics |
+| `attribute_list` | How a list or object attribute becomes a value: `mean` (default), `min`, `max`, `sum`, `median`, `first`, `last`, `count`, or `series`. With `series`, the whole list is drawn as a time series. Each item needs a time and a value, for example a price list or a weather forecast. Future points show when the span reaches ahead, e.g. `span: today` |
+| `attribute_value_key` | Which key in each list item to use as the value, e.g. `temperature`. Detected automatically when left out (`value`, `price`, `temperature`, `state`… or the first numeric key) |
+| `attribute_time_key` | Which key in each list item holds the time in `series` mode, e.g. `datetime`. Detected automatically when left out (`datetime`, `start`, `time`, `timestamp`…) |
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
 | `multiply`, `offset`, `invert` | Transform values |
 | `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
@@ -183,6 +186,36 @@ entities:
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
 | `hide_in_brush` | Leave this entity out of the brush overview (in the editor: *Appearance* → *Entities in the brush*) |
+
+### Attributes
+
+Every attribute type can be charted:
+
+- **Numbers** are used as they are. `true`/`false` and `on`/`off` become 1 and 0.
+- **Text** that holds a number, such as `"21,5 °C"` or `"12.5 m/s"`, is read as that number.
+- **Lists** of numbers or objects are reduced to one value with `attribute_list` (mean by default). They can also be drawn as a time series with `attribute_list: series`.
+- **Objects** are reduced in the same way, using their numeric values. A `{time: value}` map can also be drawn as a series.
+- **JSON strings** holding a list or object are parsed first.
+
+`attribute` takes a path to reach into nested data. A key that matches the whole path exactly always wins, so old configs read the same as before.
+
+```yaml
+type: custom:nightgraph-card
+span: today
+entities:
+  - entity: weather.home
+    attribute: forecast            # a list of {datetime, temperature, …}
+    attribute_list: series
+    attribute_value_key: temperature
+  - entity: weather.home
+    attribute: forecast[0].temperature   # first item; [-1] is the last item
+  - entity: sensor.nordpool
+    attribute: raw_today           # a price list of {start, value}
+    attribute_list: series
+  - entity: sensor.nordpool
+    attribute: today
+    attribute_list: max            # highest price in the list
+```
 
 ### Theming
 

@@ -82,6 +82,15 @@ function makeState(id, t) {
   if (ENERGY_RATE[id]) attrs.state_class = 'total_increasing';
   else if (unit) attrs.state_class = 'measurement';
   if (id === 'sensor.temp_living') attrs.target_temp = 21.5;
+  if (id === 'sensor.temp_outdoor') {
+    // list attributes like a weather forecast / an electricity price list
+    const h0 = Math.floor(t / 3600e3) * 3600e3;
+    attrs.forecast = Array.from({ length: 24 }, (_, i) => ({ datetime: new Date(h0 + (i - 12) * 3600e3).toISOString(), temperature: Math.round(valueAt('sensor.temp_outdoor', h0 + (i - 12) * 3600e3) * 10) / 10, condition: 'cloudy' }));
+    attrs.prices_json = JSON.stringify(Array.from({ length: 24 }, (_, i) => ({ start: new Date(h0 + (i - 12) * 3600e3).toISOString(), value: (0.3 + 0.2 * Math.sin(i / 3)).toFixed(2).replace('.', ',') })));
+    attrs.readings = [3, 5, 8, 13];
+    attrs.wind = '12,5 m/s';
+    attrs.raining = false;
+  }
   return { entity_id: id, state: fmt(valueAt(id, t)), attributes: attrs, last_updated: new Date(t).toISOString(), last_changed: new Date(t).toISOString() };
 }
 
@@ -172,6 +181,7 @@ const CONFIGS = [
   { title: "Brush (overview below)", chart_type: "area", hours_to_show: 48, brush: { height: 60, selection_span: "6h" }, entities: ["sensor.power", { entity: "sensor.solar_power", type: "line" }] },
   { title: "Threshold strength 80 % / 50 %", chart_type: "line", hours_to_show: 24, color_by_threshold: true, thresholds: [{ value: 800, color: "#ffb703" }, { value: 1000, color: "#ef476f" }], entities: [{ entity: "sensor.co2", threshold_strength: 80, color: "#4cc9f0" }, { entity: "sensor.co2", name: "CO₂ (50 %)", threshold_strength: 50, color: "#4cc9f0", offset: -150 }] },
   { title: "Outdoor: below thresholds", chart_type: "area", hours_to_show: 48, color_by_threshold: true, thresholds: [{ value: 2, color: "#4361ee", direction: "below", label: "Cold" }, { value: -2, color: "#7209b7", direction: "below", label: "Freezing" }, { value: 6, color: "#ef476f", label: "Warm" }], show: { threshold_bands: true }, entities: [{ entity: "sensor.temp_outdoor", color: "#06d6a0" }] },
+  { title: "Attributes: list as series + list reduce + text", chart_type: "line", hours_to_show: 24, entities: [{ entity: "sensor.temp_outdoor", attribute: "forecast", attribute_list: "series", name: "Forecast list", unit: "°C" }, { entity: "sensor.temp_outdoor", attribute: "prices_json", attribute_list: "series", name: "Price list", axis: "right" }, { entity: "sensor.temp_outdoor", attribute: "forecast[-1].temperature", name: "Last forecast item" }, { entity: "sensor.temp_outdoor", attribute: "readings", attribute_list: "max", name: "Max of readings" }, { entity: "sensor.temp_outdoor", attribute: "wind", name: "Wind (text)" }] },
   { title: "Outline style", chart_type: "line", hours_to_show: 48, color_by_threshold: true, threshold_style: "outline", thresholds: [{ value: 2, color: "#4361ee", direction: "below", label: "Cold" }, { value: 6, color: "#ef476f", label: "Warm" }], entities: [{ entity: "sensor.temp_outdoor", color: "#06d6a0", line_width: 2.5 }, { entity: "sensor.temp_outdoor", name: "Recolored", offset: -6, threshold_style: "color", color: "#06d6a0" }] },
   { title: "Outline bars", chart_type: "bar", hours_to_show: 24, period: "hour", color_by_threshold: true, threshold_style: "outline", threshold_outline_width: 2, thresholds: [{ value: 1000, color: "#ef476f", label: "High" }], entities: [{ entity: "sensor.power", color: "#4cc9f0" }] },
   { title: "Gauge with below thresholds", chart_type: "gauge", height: 160, thresholds: [{ value: 70, color: "#ffb703", direction: "below" }, { value: 20, color: "#ef476f", direction: "below" }], gauge: { min: 0, max: 100 }, entities: ["sensor.battery"] },

@@ -221,10 +221,12 @@ class NightGraphCard extends HTMLElement {
       if (st === prev) continue;
       changed = true;
       const raw = this._raw.history[histKey(ec)];
-      if (st && raw && this._usesHistory(ec)) {
+      if (st && this._attrSeries(ec)) {
+        this._raw.history[histKey(ec)] = this._attrSeriesPoints(ec);
+      } else if (st && raw && this._usesHistory(ec)) {
         const t = Date.parse(st.last_updated);
         const last = raw[raw.length - 1];
-        if (!last || t > last[0]) raw.push([t, toNumber(ec.attribute ? st.attributes[ec.attribute] : st.state)]);
+        if (!last || t > last[0]) raw.push([t, this._num(ec, ec.attribute ? getAttr(st.attributes, ec.attribute) : st.state)]);
       }
     }
     this._snapshotStates();
@@ -406,7 +408,7 @@ class NightGraphCard extends HTMLElement {
       const fetchEnd = Math.min(Date.now(), range[1]);
       const jobs = [];
       const plain = [...new Set(histEcs.filter((e) => !e.attribute).map((e) => e.entity))];
-      const withAttr = [...new Set(histEcs.filter((e) => e.attribute).map((e) => e.entity))];
+      const withAttr = [...new Set(histEcs.filter((e) => e.attribute && !this._attrSeries(e)).map((e) => e.entity))];
       jobs.push(plain.length && fetchStart < fetchEnd ? fetchHistory(hass, plain, fetchStart, fetchEnd, false) : Promise.resolve({}));
       jobs.push(withAttr.length && fetchStart < fetchEnd ? fetchHistory(hass, withAttr, fetchStart, fetchEnd, true) : Promise.resolve({}));
       const statIds = [...new Set(statEcs.map((e) => e.entity))];
@@ -421,6 +423,10 @@ class NightGraphCard extends HTMLElement {
       if (seq !== this._seq) return;
       const history = {};
       for (const ec of histEcs) {
+        if (this._attrSeries(ec)) {
+          history[histKey(ec)] = this._attrSeriesPoints(ec);
+          continue;
+        }
         const src = ec.attribute ? hAttr : hPlain;
         const rows = (src && src[ec.entity]) || [];
         let lastAttrs = null;
@@ -428,7 +434,7 @@ class NightGraphCard extends HTMLElement {
           // minimal responses only carry attributes on the first row
           if (ec.attribute && (e.a || e.attributes)) lastAttrs = e.a || e.attributes;
           const [t, raw] = historyEntry(e.a || e.attributes || !ec.attribute ? e : { ...e, a: lastAttrs }, ec.attribute);
-          return [t, toNumber(raw)];
+          return [t, this._num(ec, raw)];
         }).filter((p) => isFinite(p[0])).sort((a, b) => a[0] - b[0]);
       }
       this._raw.history = history;
@@ -484,10 +490,34 @@ class NightGraphCard extends HTMLElement {
     let current = null;
     let rawState = null;
     if (st) {
-      rawState = ec.attribute ? st.attributes[ec.attribute] : st.state;
-      current = this._transform(ec, toNumber(rawState));
+      rawState = ec.attribute ? getAttr(st.attributes, ec.attribute) : st.state;
+      if (this._attrSeries(ec)) {
+        // a list plotted as a series: the value now (last point at or before now, else the first)
+        const pts = this._attrSeriesPoints(ec);
+        const i = binarySearch(pts, Date.now());
+        const p = pts[i >= 0 ? i : 0];
+        current = this._transform(ec, p ? p[1] : null);
+      } else {
+        current = this._transform(ec, this._num(ec, rawState));
+      }
     }
     return { name, unit, decimals, color, current, rawState, st };
+  }
+
+  /** Number from a state or attribute value; attributes may be text, lists or objects. */
+  _num(ec, raw) {
+    return ec.attribute ? attrNumber(raw, ec.attribute_list, ec.attribute_value_key) : toNumber(raw);
+  }
+
+  /** Is this entity's attribute a list drawn as its own time series? */
+  _attrSeries(ec) {
+    return !!(ec && ec.attribute && ec.attribute_list === 'series');
+  }
+
+  _attrSeriesPoints(ec) {
+    const st = this._hass && this._hass.states[ec.entity];
+    if (!st) return [];
+    return attrSeries(getAttr(st.attributes, ec.attribute), ec.attribute_time_key, ec.attribute_value_key);
   }
 
   _transform(ec, v) {

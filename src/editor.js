@@ -114,6 +114,16 @@ class NightGraphCardEditor extends HTMLElement {
   _isTime() { return ['line', 'area', 'bar', 'sparkline'].includes(this._type()); }
   _stats() { return (this._c.source || 'history') === 'statistics'; }
   _hasBars() { return this._type() === 'bar' || (this._isTime() && (this._c.entities || []).some((e) => e.type === 'bar')); }
+  /** Shape of an entity's attribute value now: is it a list/object, and which keys do its items have? */
+  _attrShape(ec) {
+    const st = this._hass && ec && ec.entity && this._hass.states[ec.entity];
+    const raw = st && ec.attribute ? parseJsonish(getAttr(st.attributes, ec.attribute)) : undefined;
+    const list = raw != null && typeof raw === 'object';
+    const items = Array.isArray(raw) ? raw : list ? Object.values(raw) : [];
+    const first = items.find((x) => x && typeof x === 'object' && !Array.isArray(x));
+    return { list, keys: first ? Object.keys(first) : [] };
+  }
+
   /** Is the brush turned on (brush: true or brush.enabled)? */
   _brushOn() {
     const b = this._c.brush;
@@ -276,12 +286,22 @@ class NightGraphCardEditor extends HTMLElement {
       case 'attr': {
         const st = this._hass && f.entity && this._hass.states[f.entity];
         // every attribute except display metadata; numeric ones first
-        const skip = ['friendly_name', 'icon', 'entity_picture', 'unit_of_measurement', 'device_class', 'state_class', 'supported_features', 'attribution', 'restored', 'editable', 'options'];
+        const skip = ['friendly_name', 'icon', 'entity_picture', 'unit_of_measurement', 'device_class', 'state_class', 'supported_features', 'attribution'];
         const all = st ? Object.keys(st.attributes).filter((k) => !skip.includes(k)) : [];
-        const isNumAttr = (k) => toNumber(st.attributes[k]) != null;
-        const attrs = all.filter(isNumAttr).concat(all.filter((k) => !isNumAttr(k)));
+        const kindOf = (k) => {
+          const x = parseJsonish(st.attributes[k]);
+          if (Array.isArray(x)) return `list of ${x.length}`;
+          if (x && typeof x === 'object') return 'object';
+          if (looseNumber(x) != null) return '';
+          return x == null ? 'empty now' : 'text, no number now';
+        };
+        const attrs = all.filter((k) => kindOf(k) === '').concat(all.filter((k) => kindOf(k) !== ''));
         if (v && !attrs.includes(v)) attrs.unshift(v);
-        const label = (a) => (st && a in st.attributes && !isNumAttr(a) ? `${a} (no number right now)` : a);
+        const label = (a) => {
+          if (!st || !(a in st.attributes)) return a === v && v ? `${a} (path)` : a;
+          const k = kindOf(a);
+          return k ? `${a} (${k})` : a;
+        };
         return `<label class="${cls}"><span>${esc(f.l)}</span><select data-p="${f.p}" data-t="select"${rr}><option value="">State (default)</option>${
           attrs.map((a) => `<option value="${esc(a)}"${a === v ? ' selected' : ''}>${esc(label(a))}</option>`).join('')
         }</select>${help}</label>`;
@@ -369,6 +389,10 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('type'), l: 'Draw as', t: 'select', o: OPT.series_type, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
           { p: P('axis'), l: 'Y axis', t: 'select', o: OPT.axis, if: () => ['line', 'area', 'bar'].includes(type) },
           { p: P('attribute'), l: 'Data from attribute', t: 'attr', entity: ec.entity, rr: true, h: ec.attribute && this._stats() ? 'Attributes always use history, since long-term statistics have no attributes.' : '' },
+          { p: P('attribute'), l: 'Attribute path (advanced)', t: 'text', ph: 'e.g. forecast[0].temperature', rr: true, if: () => !!ec.attribute, h: 'Reach into lists and objects with dots or [index]. [-1] is the last item.' },
+          { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', 'Average of the values'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items'], ['series', 'Plot the list as a time series']], rr: true, if: () => !!ec.attribute && (this._attrShape(ec).list || !!ec.attribute_list) },
+          { p: P('attribute_value_key'), l: 'Value key in each item', t: 'select', o: [['', 'Auto']].concat(this._attrShape(ec).keys.map((k) => [k, k])), if: () => !!ec.attribute && (this._attrShape(ec).keys.length > 0 || !!ec.attribute_value_key) },
+          { p: P('attribute_time_key'), l: 'Time key in each item', t: 'select', o: [['', 'Auto']].concat(this._attrShape(ec).keys.map((k) => [k, k])), if: () => ec.attribute_list === 'series' },
           { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },
           { p: P('aggregate'), l: 'Aggregate', t: 'select', o: [['', 'Same as chart']].concat(OPT.aggregate.slice(1)), if: () => !this._stats() && (sType === 'bar' || type === 'heatmap') },
           { p: P('unit'), l: 'Unit', t: 'text', ph: (st && st.attributes.unit_of_measurement) || '' },

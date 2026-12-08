@@ -372,6 +372,157 @@ function toNumber(s) {
   return null;
 }
 
+/* ----------------------------- attributes ------------------------------ */
+
+// Common key names in lists of objects (forecasts, price lists, ...)
+const ATTR_TIME_KEYS = ['datetime', 'start', 'start_time', 'startsAt', 'starts_at', 'time', 'from', 'date', 'timestamp', 'period_start', 'begin', 'dt', 't', 'x'];
+const ATTR_VALUE_KEYS = ['value', 'state', 'price', 'total', 'temperature', 'native_value', 'mean', 'avg', 'average', 'amount', 'level', 'v', 'y', 'val'];
+const ATTR_REDUCERS = ['mean', 'min', 'max', 'sum', 'median', 'first', 'last', 'count'];
+
+/** A JSON string attribute ("[...]" or "{...}") becomes its parsed value; anything else is returned as is. */
+function parseJsonish(v) {
+  if (typeof v !== 'string') return v;
+  const s = v.trim();
+  if (!(s.startsWith('[') || s.startsWith('{'))) return v;
+  try { return JSON.parse(s); } catch (e) { return v; }
+}
+
+/** Read a value inside attributes by path: "a", "a.b", "a[0].b", "a.0.b", "a[-1]" (last), "a.first"/"a.last".
+ *  An attribute whose exact name matches the path wins, so names with dots keep working. */
+function getAttr(attrs, path) {
+  if (!attrs || path == null || path === '') return undefined;
+  if (Object.prototype.hasOwnProperty.call(attrs, path)) return attrs[path];
+  const keys = String(path)
+    .replace(/\[([^\]]+)\]/g, (m, k) => '.' + k.trim().replace(/^["']|["']$/g, ''))
+    .split('.')
+    .filter((k) => k !== '');
+  let cur = attrs;
+  for (const k of keys) {
+    cur = parseJsonish(cur);
+    if (cur == null) return undefined;
+    if (Array.isArray(cur)) {
+      let i = k === 'first' ? 0 : k === 'last' ? cur.length - 1 : parseInt(k, 10);
+      if (!isFinite(i)) return undefined;
+      if (i < 0) i += cur.length;
+      cur = cur[i];
+    } else if (typeof cur === 'object') {
+      cur = cur[k];
+    } else {
+      return undefined;
+    }
+  }
+  return cur;
+}
+
+/** A number from any scalar: numbers, numeric text ("21,5", "21.5 °C", "-3"), booleans and on/off-like states. */
+function looseNumber(v) {
+  const n = toNumber(v);
+  if (n != null) return n;
+  if (typeof v !== 'string') return null;
+  const s = v.trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(s)) return null; // a date, not a measurement
+  const m = s.match(/^[-+]?(?:\d+(?:[.,]\d+)?|[.,]\d+)(?:e[-+]?\d+)?/i);
+  return m ? parseFloat(m[0].replace(',', '.')) : null;
+}
+
+/** The key holding the value in an object: the preferred one, a well-known name, or the first numeric non-time key. */
+function attrValueKey(o, pref) {
+  if (!o || typeof o !== 'object') return null;
+  if (pref && pref in o) return pref;
+  for (const k of ATTR_VALUE_KEYS) if (k in o && looseNumber(o[k]) != null) return k;
+  for (const k of Object.keys(o)) if (!ATTR_TIME_KEYS.includes(k) && typeof o[k] !== 'object' && looseNumber(o[k]) != null) return k;
+  return null;
+}
+
+function attrTimeKey(o, pref) {
+  if (!o || typeof o !== 'object') return null;
+  if (pref && pref in o) return pref;
+  for (const k of ATTR_TIME_KEYS) if (k in o && attrTime(o[k]) != null) return k;
+  return null;
+}
+
+/** A timestamp in ms from a date string, a Date, or epoch seconds / milliseconds. */
+function attrTime(v) {
+  if (v == null || v === '') return null;
+  if (v instanceof Date) return isFinite(v.getTime()) ? v.getTime() : null;
+  if (typeof v === 'number') return isFinite(v) ? (Math.abs(v) < 1e11 ? v * 1000 : v) : null;
+  const s = String(v).trim();
+  if (/^-?\d+(\.\d+)?$/.test(s)) return attrTime(+s);
+  const t = Date.parse(s);
+  return isFinite(t) ? t : null;
+}
+
+function reduceNumbers(vals, how) {
+  if (how === 'count') return vals.length;
+  if (!vals.length) return null;
+  switch (how) {
+    case 'min': return Math.min(...vals);
+    case 'max': return Math.max(...vals);
+    case 'sum': return vals.reduce((a, b) => a + b, 0);
+    case 'first': return vals[0];
+    case 'last': return vals[vals.length - 1];
+    case 'median': {
+      const s = vals.slice().sort((a, b) => a - b);
+      const h = s.length >> 1;
+      return s.length % 2 ? s[h] : (s[h - 1] + s[h]) / 2;
+    }
+    default: return vals.reduce((a, b) => a + b, 0) / vals.length;
+  }
+}
+
+/** Turn any attribute value into one number.
+ *  Lists and objects are reduced with `how` (mean by default; count when nothing in them is numeric). */
+function attrNumber(raw, how, valueKey) {
+  raw = parseJsonish(raw);
+  if (raw == null) return null;
+  if (Array.isArray(raw) || typeof raw === 'object') {
+    const items = Array.isArray(raw) ? raw : (() => {
+      const k = attrValueKey(raw, valueKey);
+      return k ? null : Object.values(raw);
+    })();
+    if (items === null) return looseNumber(raw[attrValueKey(raw, valueKey)]);
+    if (how === 'count') return items.length;
+    const vals = [];
+    for (const it of items) {
+      const v = it != null && typeof it === 'object' ? (Array.isArray(it) ? looseNumber(it[1]) : looseNumber(it[attrValueKey(it, valueKey)])) : looseNumber(it);
+      if (v != null) vals.push(v);
+    }
+    if (!vals.length) return how && how !== 'mean' ? null : items.length;
+    return reduceNumbers(vals, ATTR_REDUCERS.includes(how) ? how : 'mean');
+  }
+  return looseNumber(raw);
+}
+
+/** Read a list attribute as a time series: [[t, v], ...] sorted by time.
+ *  Accepts lists of objects ({start, value}), lists of [time, value] pairs, and {time: value} objects. */
+function attrSeries(raw, timeKey, valueKey) {
+  raw = parseJsonish(raw);
+  if (raw == null || typeof raw !== 'object') return [];
+  let items = raw;
+  if (!Array.isArray(raw)) {
+    // {time: value} map, or an object holding the list in one of its keys
+    const lists = Object.values(raw).filter((v) => Array.isArray(parseJsonish(v)));
+    if (lists.length === 1 && !Object.keys(raw).some((k) => attrTime(k) != null)) items = parseJsonish(lists[0]);
+    else items = Object.entries(raw).map(([k, v]) => [k, v]);
+  }
+  const out = [];
+  for (const it of items) {
+    let t = null;
+    let v = null;
+    if (Array.isArray(it)) {
+      t = attrTime(it[0]);
+      v = attrNumber(it[1], 'first', valueKey);
+    } else if (it && typeof it === 'object') {
+      const tk = attrTimeKey(it, timeKey);
+      const vk = attrValueKey(it, valueKey);
+      t = tk ? attrTime(it[tk]) : null;
+      v = vk ? looseNumber(it[vk]) : null;
+    }
+    if (t != null) out.push([t, v]);
+  }
+  return out.sort((a, b) => a[0] - b[0]);
+}
+
 function binarySearch(points, t) {
   // index of last point with p[0] <= t, or -1
   let lo = 0;

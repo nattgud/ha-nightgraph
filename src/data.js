@@ -14,7 +14,7 @@ function historyEntry(e, attribute) {
   let raw;
   if (attribute) {
     const attrs = e.a || e.attributes;
-    raw = attrs ? attrs[attribute] : undefined;
+    raw = attrs ? getAttr(attrs, attribute) : undefined;
   } else {
     raw = e.s !== undefined ? e.s : e.state;
   }
