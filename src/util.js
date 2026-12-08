@@ -163,6 +163,18 @@ function thresholdSpans(thresholds, lo, hi) {
   return out;
 }
 
+/** Parse a duration such as 90 (hours), "30min", "6h", "2d" or "1w" into ms. Returns null if invalid. */
+function parseDuration(v) {
+  if (v == null || v === '') return null;
+  if (typeof v === 'number') return isFinite(v) && v > 0 ? v * HOUR : null;
+  const mt = String(v).trim().toLowerCase().match(/^(\d+(?:\.\d+)?)\s*(s|sec|m|min|h|hour|hours|d|day|days|w|week|weeks)?$/);
+  if (!mt) return null;
+  const n = parseFloat(mt[1]);
+  const u = mt[2] || 'h';
+  const mult = u[0] === 's' ? 1000 : u === 'm' || u === 'min' ? MIN : u[0] === 'h' ? HOUR : u[0] === 'd' ? DAY : 7 * DAY;
+  return n > 0 ? n * mult : null;
+}
+
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
 function thStrength(pct) {
   const n = parseFloat(pct);

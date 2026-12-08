@@ -34,7 +34,7 @@ class NGChart {
     canvas.addEventListener('pointermove', (e) => this._onMove(e));
     canvas.addEventListener('pointerdown', (e) => this._onDown(e));
     canvas.addEventListener('pointerup', (e) => this._onUp(e));
-    canvas.addEventListener('pointerleave', () => { if (!this.drag && !this._touches.size) { this.pointer = null; this.request(); } });
+    canvas.addEventListener('pointerleave', () => { if (!this.drag && !this._bd && !this._touches.size) { this.pointer = null; this._setCursor(''); this.request(); } });
     canvas.addEventListener('pointercancel', (e) => this._onCancel(e));
     canvas.addEventListener('dblclick', () => this.resetZoom());
     canvas.addEventListener('wheel', (e) => this._onWheel(e), { passive: false });
@@ -175,6 +175,7 @@ class NGChart {
   }
 
   _onCancel(e) {
+    this._bd = null;
     this._touches.delete(e.pointerId);
     this._pinch = null;
     this._pan = null;
@@ -202,6 +203,19 @@ class NGChart {
 
   _onMove(e) {
     const p = this._pos(e);
+    if (this._bd) {
+      this._brushMove(p);
+      return;
+    }
+    if (this._brush && !p.touch) {
+      if (this._inBrush(p)) {
+        const mode = this._brushMode(p);
+        this._setCursor(mode === 'l' || mode === 'r' ? 'ew-resize' : mode === 'move' ? 'grab' : 'crosshair');
+        if (this.pointer) { this.pointer = null; this.request(); }
+        return;
+      }
+      this._setCursor('');
+    }
     if (p.touch && this._touches.has(e.pointerId)) {
       this._touches.set(e.pointerId, p);
       const h = this._hit;
@@ -233,6 +247,10 @@ class NGChart {
 
   _onDown(e) {
     const p = this._pos(e);
+    if (this._inBrush(p) && (p.touch || e.button === 0)) {
+      this._brushDown(e, p);
+      return;
+    }
     const h = this._hit;
     if (p.touch && h && this._canZoom(p)) {
       this._touches.set(e.pointerId, p);
@@ -260,6 +278,10 @@ class NGChart {
 
   _onUp(e) {
     const p = this._pos(e);
+    if (this._bd) {
+      this._brushUp(p);
+      return;
+    }
     const h = this._hit;
     if (p.touch && this._touches.has(e.pointerId)) {
       this._touches.delete(e.pointerId);
@@ -322,6 +344,7 @@ class NGChart {
     }
     const p = easeOutCubic(this.progress);
     this._hit = null;
+    this._brush = null;
     ctx.font = `12px ${m.theme.font}`;
     ctx.textBaseline = 'middle';
     switch (m.kind) {
@@ -344,7 +367,11 @@ class NGChart {
     const show = o.show;
     const T = m.theme;
     const W = this.w;
-    const H = this.h;
+    // optional brush (overview chart) below the main chart, only when enabled
+    const brush = !spark && o.brush && o.brush.enabled ? o.brush : null;
+    const brushH = brush ? clamp(+brush.height || 60, 24, 400) : 0;
+    const BRUSH_GAP = 10;
+    const H = brush ? Math.max(40, this.h - brushH - BRUSH_GAP) : this.h;
     const x0 = this.zoom ? this.zoom[0] : m.start;
     const x1 = this.zoom ? this.zoom[1] : m.end;
     const vis = m.series.filter((s) => !s.hidden && s.points.length);
@@ -793,6 +820,9 @@ class NGChart {
       }
     }
 
+    /* --- brush --- */
+    if (brush) this._drawBrush(ctx, m, plot, H + BRUSH_GAP, this.h - H - BRUSH_GAP);
+
     /* --- hover --- */
     const hit = { kind: 'time', plot, tAt, hoverSeries: null };
     this._hit = hit;
@@ -877,6 +907,192 @@ class NGChart {
   }
 
   /** Turn series points into pixel segments split at gaps, with min/max decimation. */
+  /* ------------------------------- brush ------------------------------- */
+
+  /** Map between time and x inside the brush (always the full range). */
+  _brushX(t) {
+    const b = this._brush;
+    const m = this.model;
+    return b.l + ((t - m.start) / (m.end - m.start || 1)) * b.w;
+  }
+
+  _brushT(x) {
+    const b = this._brush;
+    const m = this.model;
+    return m.start + ((clamp(x, b.l, b.r) - b.l) / b.w) * (m.end - m.start);
+  }
+
+  /** Overview of the full range below the main chart, with the visible window marked. */
+  _drawBrush(ctx, m, plot, by, bh) {
+    if (!(m.end > m.start) || bh < 10) return;
+    const T = m.theme;
+    const b = { l: plot.l, r: plot.r, w: plot.w, t: by, b: by + bh, h: bh };
+    this._brush = b;
+    const s0 = m.start;
+    const s1 = m.end;
+    const series = m.series.filter((s) => !s.hidden && s.points.length && s.inBrush !== false);
+
+    ctx.save();
+    roundRect(ctx, b.l, b.t, b.w, b.h, 4);
+    ctx.fillStyle = rgba(T.grid, 0.25);
+    ctx.fill();
+    ctx.clip();
+
+    // y domain per axis over the full range
+    const dom = {};
+    for (const s of series) {
+      const k = s.axis === 'right' ? 'right' : 'left';
+      const d = dom[k] || (dom[k] = { min: Infinity, max: -Infinity });
+      for (const p of s.points) {
+        const v = p[1];
+        if (v == null || p[0] < s0 || p[0] > s1) continue;
+        if (v < d.min) d.min = v;
+        if (v > d.max) d.max = v;
+      }
+      if (s.type === 'bar' || s.type === 'area') {
+        d.min = Math.min(d.min, 0);
+        d.max = Math.max(d.max, 0);
+      }
+    }
+    for (const d of Object.values(dom)) {
+      if (!isFinite(d.min)) { d.min = 0; d.max = 1; }
+      if (d.max === d.min) d.max = d.min + 1;
+      const pad = (d.max - d.min) * 0.08;
+      if (d.min !== 0) d.min -= pad;
+      d.max += pad;
+    }
+    const BX = (t) => b.l + ((t - s0) / (s1 - s0)) * b.w;
+    const BY = (s, v) => {
+      const d = dom[s.axis === 'right' ? 'right' : 'left'];
+      return b.b - 3 - ((v - d.min) / (d.max - d.min)) * (b.h - 6);
+    };
+
+    for (const s of series) {
+      if (s.type === 'bar') {
+        ctx.fillStyle = rgba(s.color, 0.6);
+        const y0 = BY(s, clamp(0, dom[s.axis === 'right' ? 'right' : 'left'].min, Infinity));
+        for (const p of s.points) {
+          if (p[1] == null) continue;
+          const xa = BX(p[0]);
+          const xb = BX(p[2] || p[0] + (m.bucketMs || HOUR));
+          const y = BY(s, p[1]);
+          ctx.fillRect(xa, Math.min(y, y0), Math.max(1, xb - xa - 1), Math.abs(y0 - y));
+        }
+        continue;
+      }
+      const segs = this._segments(s, BX, (v) => BY(s, v), s0, s1, b);
+      ctx.lineJoin = 'round';
+      if (s.type === 'area' || s.fillOpacity > 0) {
+        ctx.fillStyle = rgba(s.color, 0.15);
+        for (const seg of segs) {
+          if (seg.length < 2) continue;
+          ctx.beginPath();
+          tracePath(ctx, seg, s.curve || 'smooth', true);
+          ctx.lineTo(seg[seg.length - 1][0], b.b);
+          ctx.lineTo(seg[0][0], b.b);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+      ctx.strokeStyle = rgba(s.color, 0.9);
+      ctx.lineWidth = 1.25;
+      for (const seg of segs) {
+        if (seg.length < 2) continue;
+        ctx.beginPath();
+        tracePath(ctx, seg, s.curve || 'smooth', true);
+        ctx.stroke();
+      }
+    }
+
+    // dim outside the visible window
+    const [a, z] = this.zoom || [s0, s1];
+    const xa = clamp(BX(a), b.l, b.r);
+    const xz = clamp(BX(z), b.l, b.r);
+    ctx.fillStyle = rgba(T.bg, 0.65);
+    if (xa > b.l) ctx.fillRect(b.l, b.t, xa - b.l, b.h);
+    if (xz < b.r) ctx.fillRect(xz, b.t, b.r - xz, b.h);
+    ctx.restore();
+
+    // window frame and handles
+    ctx.save();
+    ctx.strokeStyle = rgba(T.text, this.zoom ? 0.6 : 0.25);
+    ctx.lineWidth = 1;
+    ctx.strokeRect(Math.round(xa) + 0.5, b.t + 0.5, Math.max(1, Math.round(xz - xa) - 1), b.h - 1);
+    const hh = Math.min(22, b.h - 8);
+    ctx.fillStyle = rgba(T.text, 0.85);
+    for (const x of [xa, xz]) {
+      roundRect(ctx, x - 3, b.t + (b.h - hh) / 2, 6, hh, 3);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  _inBrush(p) {
+    const b = this._brush;
+    return !!(b && p.x >= b.l - 10 && p.x <= b.r + 10 && p.y >= b.t && p.y <= b.b);
+  }
+
+  /** What a press at p would do in the brush: 'l' / 'r' (resize), 'move' or 'new'. */
+  _brushMode(p) {
+    const [a, z] = this._range();
+    const xa = this._brushX(a);
+    const xz = this._brushX(z);
+    const tol = p.touch ? 14 : 7;
+    const dl = Math.abs(p.x - xa);
+    const dr = Math.abs(p.x - xz);
+    if (dl <= tol || dr <= tol) return dl < dr ? 'l' : 'r';
+    if (this.zoom && p.x > xa && p.x < xz) return 'move';
+    return 'new';
+  }
+
+  _brushDown(e, p) {
+    const [a, z] = this._range();
+    this._bd = { mode: this._brushMode(p), x0: p.x, a, z, moved: false };
+    this.pointer = null;
+    try { this.canvas.setPointerCapture(e.pointerId); } catch (err) { /* ignore */ }
+    this.request();
+  }
+
+  _brushMove(p) {
+    const bd = this._bd;
+    const b = this._brush;
+    if (!b) return;
+    if (Math.abs(p.x - bd.x0) > 3) bd.moved = true;
+    if (!bd.moved) return;
+    const m = this.model;
+    const minW = Math.min(m.end - m.start, Math.max(60e3, (m.end - m.start) / 5000));
+    const t = this._brushT(p.x);
+    if (bd.mode === 'move') {
+      const shift = ((p.x - bd.x0) / b.w) * (m.end - m.start);
+      this._setZoom(bd.a + shift, bd.z + shift);
+    } else if (bd.mode === 'l') {
+      this._setZoom(Math.min(t, bd.z - minW), bd.z);
+    } else if (bd.mode === 'r') {
+      this._setZoom(bd.a, Math.max(t, bd.a + minW));
+    } else {
+      const t0 = this._brushT(bd.x0);
+      if (Math.abs(t - t0) >= minW) this._setZoom(Math.min(t, t0), Math.max(t, t0));
+    }
+  }
+
+  _brushUp(p) {
+    const bd = this._bd;
+    this._bd = null;
+    if (!bd.moved && this.zoom && (bd.mode === 'new' || bd.mode === 'move') && this._brush) {
+      // click: center the current window on the clicked time
+      const w = bd.z - bd.a;
+      const t = this._brushT(p.x);
+      this._setZoom(t - w / 2, t + w / 2);
+    }
+    this.request();
+  }
+
+  _setCursor(c) {
+    if (this._cursor === c) return;
+    this._cursor = c;
+    this.canvas.style.cursor = c;
+  }
+
   _segments(s, X, Y, x0, x1, plot) {
     const pts = s.points;
     const segs = [];

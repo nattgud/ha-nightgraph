@@ -193,12 +193,17 @@ class NightGraphCard extends HTMLElement {
         color: t.color || '#ef476f',
         direction: /^(below|under|down|lt|lte|<=?)$/i.test(String(t.direction || '').trim()) ? 'below' : 'above',
       }));
+    // brush (overview chart): off unless enabled with `brush: true` or `brush: { ... }`
+    const br = config.brush;
+    c.brush = br === true ? { enabled: true } : br && typeof br === 'object' && br.enabled !== false ? { ...br, enabled: true } : { enabled: false };
+    if (c.brush.enabled && !['line', 'area', 'bar', undefined].includes(c.chart_type)) c.brush.enabled = false;
+    this._brushInit = false;
     this._config = c;
     this._hiddenRuntime.clear();
     this._animateNext = true;
     this.chart.zoom = null;
     this.$.reset.hidden = true;
-    this.style.setProperty('--ng-height', `${+c.height || 200}px`);
+    this.style.setProperty('--ng-height', `${(+c.height || 200) + this._brushExtra()}px`);
     this.$.card.classList.toggle('transparent', !!c.transparent);
     if (this._hass) this._update(true);
   }
@@ -249,7 +254,13 @@ class NightGraphCard extends HTMLElement {
 
   getCardSize() {
     const c = this._config || DEFAULTS;
-    return Math.max(2, Math.ceil(((+c.height || 200) + 70) / 50));
+    return Math.max(2, Math.ceil(((+c.height || 200) + this._brushExtra() + 70) / 50));
+  }
+
+  /** Extra canvas height for the brush (0 when it is off). */
+  _brushExtra() {
+    const b = this._config && this._config.brush;
+    return b && b.enabled ? clamp(+b.height || 60, 24, 400) + 10 : 0;
   }
 
   getGridOptions() {
@@ -521,6 +532,7 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        inBrush: !ec.hide_in_brush,
         thStyle: String((ec.threshold_style || c.threshold_style || 'color')).toLowerCase() === 'outline' ? 'outline' : 'color',
         thOutlineWidth: clamp(parseFloat(ec.threshold_outline_width ?? c.threshold_outline_width) || 1.5, 0.5, 10),
         thStrength: thStrength(ec.threshold_strength !== undefined && ec.threshold_strength !== '' ? ec.threshold_strength : c.threshold_strength),
@@ -710,6 +722,12 @@ class NightGraphCard extends HTMLElement {
     const animate = this._animateNext && !this._loading && !this._noData(model);
     if (animate) this._animateNext = false;
     this.chart.setModel(model, animate);
+    // brush: start with the configured window (e.g. the last 6 hours) once data is in
+    if (c.brush && c.brush.enabled && !this._brushInit && !this._loading && !this._noData(model)) {
+      this._brushInit = true;
+      const span = parseDuration(c.brush.selection_span);
+      if (span && span < model.end - model.start) this.chart._setZoom(model.end - span, model.end);
+    }
   }
 
   _noData(model) {

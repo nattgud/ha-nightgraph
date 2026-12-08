@@ -93,6 +93,7 @@ class NightGraphCardEditor extends HTMLElement {
     if (incoming === this._lastSent && this._rendered) return;
     this._config = clone(config) || {};
     if (Array.isArray(this._config.entities)) this._config.entities = normalizeEntities(this._config.entities);
+    if (this._config.brush === true) this._config.brush = { enabled: true };
     this._render();
   }
 
@@ -113,6 +114,12 @@ class NightGraphCardEditor extends HTMLElement {
   _isTime() { return ['line', 'area', 'bar', 'sparkline'].includes(this._type()); }
   _stats() { return (this._c.source || 'history') === 'statistics'; }
   _hasBars() { return this._type() === 'bar' || (this._isTime() && (this._c.entities || []).some((e) => e.type === 'bar')); }
+  /** Is the brush turned on (brush: true or brush.enabled)? */
+  _brushOn() {
+    const b = this._c.brush;
+    return b === true || !!(b && typeof b === 'object' && b.enabled !== false);
+  }
+
   _val(p) {
     const v = getPath(this._c, p);
     if (v !== undefined) return v;
@@ -374,6 +381,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('show_points'), l: 'Show points', t: 'bool', if: () => time && sType !== 'bar' },
           { p: P('invert'), l: 'Invert sign', t: 'bool' },
           { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) },
+          { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
           { p: P('hidden'), l: 'Hidden', t: 'bool' },
         ]);
         html += '</div>';
@@ -506,6 +514,9 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'decimals', l: 'Decimals (all values)', t: 'number', min: 0, max: 6, step: 1 },
       { p: 'zoom', l: 'Zoom (drag, scroll wheel or pinch; double-click/double-tap resets)', t: 'bool', if: () => time, rr: true },
       { p: 'zoom_wheel', l: 'Scroll wheel zoom', t: 'select', o: [['always', 'Always'], ['ctrl', 'Only with Ctrl / ⌘'], ['off', 'Off']], if: () => time && this._val('zoom') !== false },
+      { p: 'brush.enabled', l: 'Brush: small overview chart below (drag to choose what the main chart shows)', t: 'bool', full: true, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
+      { p: 'brush.height', l: 'Brush height (px)', t: 'number', min: 24, max: 400, step: 4, ph: '60', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
+      { p: 'brush.selection_span', l: 'Brush start window', t: 'text', ph: 'e.g. 6h, 2d (empty = all)', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
       { p: 'animate', l: 'Animations', t: 'bool' },
       { p: 'transparent', l: 'Transparent card background', t: 'bool' },
       { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },

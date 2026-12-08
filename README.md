@@ -88,6 +88,18 @@ entities:
 ```
 
 ```yaml
+# Two days of power with a brush below, starting on the last 6 hours
+type: custom:nightgraph-card
+chart_type: area
+hours_to_show: 48
+brush:
+  height: 60
+  selection_span: 6h
+entities:
+  - sensor.house_power
+```
+
+```yaml
 # Battery: red at or below 20 %, yellow at or below 50 %
 type: custom:nightgraph-card
 chart_type: line
@@ -142,6 +154,7 @@ entities:
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |
 | `zoom` | `true` | Zoom by dragging with the mouse, the scroll wheel or pinching on touch screens. Drag with one finger to pan a zoomed chart, horizontal scroll pans too. Double-click or double-tap resets |
 | `zoom_wheel` | `always` | Scroll wheel zoom: `always`, `ctrl` (only with Ctrl/⌘ held) or `off`. When the chart is fully zoomed out, scrolling down scrolls the page |
+| `brush` | off | Small overview chart below the main chart (line/area/bar), like a "brush". Off unless you turn it on: `brush: true` or `brush: { height: 60, selection_span: 6h }`. Drag the window or its edges, drag or click elsewhere to pick a new one. `selection_span` is the window shown at start (`30min`, `6h`, `2d`, `1w`, or hours as a number); empty shows everything |
 | `animate` | `true` | Entry animations |
 | `transparent` | `false` | No card background |
 | `click_opens_more_info` | `true` | |
@@ -169,6 +182,7 @@ entities:
 | `threshold_style`, `threshold_outline_width` | Threshold style for this entity (`color` or `outline`) and outline width (override the card values) |
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
+| `hide_in_brush` | Leave this entity out of the brush overview |
 
 ### Theming
 
