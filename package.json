@@ -1,6 +1,6 @@
 {
   "name": "ha-nightgraph",
-  "version": "1.8.2",
+  "version": "1.8.3",
   "description": "Fast, dependency-free canvas charts for Home Assistant dashboards.",
   "type": "module",
   "scripts": {

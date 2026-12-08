@@ -1,7 +1,7 @@
-/*! NightGraph v1.8.2 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.8.3 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.8.2';
+const NG_VERSION = '1.8.3';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -664,6 +664,7 @@ function rowExpr(expr, row, vars) {
 }
 
 const ROW_MATCH_CACHE = new Map();
+const ROW_MATCH_ERR = new Map();
 
 /* Time parts a pattern can name. Two letters = exactly two digits (as in date formats); the others take any number. */
 const PART_NUM = '\\d+(?:[.,]\\d+)?';
@@ -675,9 +676,20 @@ const PART_RE = {
   ampm: '[AaPp]\\.?[Mm]\\.?', unix: PART_NUM, epoch: PART_NUM,
 };
 const PART_KEYS = {
-  year: ['yyyy', 'yy', 'year'], month: ['MM', 'month'], day: ['dd', 'day'],
+  year: ['yyyy', 'yy', 'year', 'y'], month: ['MM', 'month', 'mo'], day: ['dd', 'day', 'd'],
   hour: ['h', 'hour', 'hours', 'HH', 'hh', 'H'], min: ['m', 'min', 'minute', 'minutes', 'mm'], sec: ['s', 'sec', 'second', 'seconds', 'ss'],
 };
+
+/** The regular expression for a part's format: int (whole number), dec (number with decimals),
+ *  a digit count such as 2, or a range such as 1-2. Throws on anything else, so the pattern is reported. */
+function partFormat(fmt) {
+  if (fmt === 'int') return '\\d+';
+  if (fmt === 'dec') return PART_NUM;
+  if (/^\d+$/.test(fmt)) return `\\d{${fmt}}`;
+  if (/^\d+-\d+$/.test(fmt)) return `\\d{${fmt.replace('-', ',')}}`;
+  if (fmt === 'text') return '.+?';
+  throw new Error(`unknown format "${fmt}" (use int, dec, text, a digit count such as 2, or 1-2)`);
+}
 
 /** The time that a pattern's parts describe, or null when they name none.
  *  Missing date parts are today's; decimals carry over (h 13.75 = 13:45, m 1.5 = 1 min 30 s). */
@@ -718,12 +730,13 @@ function rowMatcher(p) {
   if (ROW_MATCH_CACHE.has(p)) return ROW_MATCH_CACHE.get(p);
   let re = null;
   try {
-    if (/\{[A-Za-z_$][\w$]*\}/.test(p)) {
+    if (/\{[A-Za-z_$][\w$]*(?::[\w-]+)?\}/.test(p)) {
       const seen = new Set();
-      const src = p.split(/(\{[A-Za-z_$][\w$]*\})/).map((x) => {
+      const src = p.split(/(\{[A-Za-z_$][\w$]*(?::[\w-]+)?\})/).map((x) => {
         if (!/^\{.+\}$/.test(x)) return x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        const name = x.slice(1, -1);
-        const body = PART_RE[name] || '.+?';
+        // {part} or {part:format}: int, dec, a digit count (2) or a range (1-2)
+        const [name, fmt] = x.slice(1, -1).split(':');
+        const body = fmt ? partFormat(fmt) : PART_RE[name] || '.+?';
         if (seen.has(name)) return `(?:${body})`;
         seen.add(name);
         return `(?<${name}>${body})`;
@@ -734,11 +747,18 @@ function rowMatcher(p) {
       re = sl ? new RegExp(sl[1], sl[2]) : new RegExp(p);
     }
   } catch (e) {
+    ROW_MATCH_ERR.set(p, e.message);
     if (!ROW_EXPR_WARNED.has(p)) { ROW_EXPR_WARNED.add(p); console.warn('nightgraph-card: cannot read pattern', p, e.message); }
     re = null;
   }
   ROW_MATCH_CACHE.set(p, re);
   return re;
+}
+
+/** Why a pattern can't be read, or null. */
+function rowMatchError(p) {
+  if (p == null || String(p).trim() === '') return null;
+  return rowMatcher(p) ? null : ROW_MATCH_ERR.get(String(p).trim()) || 'invalid pattern';
 }
 
 /** Names a row pattern captures (for the editor's buttons). */
@@ -779,7 +799,7 @@ function matchParts(re, text) {
 function partProblem(parts) {
   const P = (ks) => { for (const k of ks) if (parts[k] != null && parts[k] !== '') return +parts[k]; return null; };
   const m = P(PART_KEYS.min), s = P(PART_KEYS.sec), h = P(PART_KEYS.hour), mo = P(PART_KEYS.month);
-  const d = parts.dd != null ? +parts.dd : /^\d{1,2}$/.test(String(parts.day ?? '')) ? +parts.day : null;
+  const d = parts.dd != null ? +parts.dd : parts.d != null ? +parts.d : /^\d{1,2}$/.test(String(parts.day ?? '')) ? +parts.day : null;
   // a minute or second with more parts after it must be below 60; an hour within a day below 24 (or 24 for "end of day")
   if (m != null && m >= 60 && (h != null || s != null)) return { part: 'minute', value: m };
   if (s != null && s >= 60 && (m != null || h != null)) return { part: 'second', value: s };
@@ -827,8 +847,10 @@ function suggestPattern(subjects) {
   // the fixed text before the first digit and after the last one
   const pre = common(xs, false).match(/^\D*/)[0].replace(/[{}]/g, '');
   const suf = common(xs, true).match(/\D*$/)[0].replace(/[{}]/g, '');
-  const cores = ['{h}', '{h}.{m}', '{h}:{m}', '{h}_{m}', '{h}-{m}', '{h},{m}', '{HH}{mm}', '{h}:{m}:{s}', '{h}:{mm} {ampm}', '{h}{ampm}',
-    '{date} {h}:{m}', '{date}T{h}:{m}', '{date} {h}:{m}:{s}', '{date}T{h}:{m}:{s}', '{date}', '{yyyy}{MM}{dd}{HH}{mm}', '{yyyy}{MM}{dd}', '{unix}'];
+  const cores = ['{h:dec}', '{h:int}.{m:2}', '{h:int}.{m:int}', '{h:int}:{m:2}', '{h:int}:{m:int}', '{h:int}_{m:int}', '{h:int}-{m:int}', '{h:int},{m:2}',
+    '{h:2}{m:2}', '{h:int}:{m:2}:{s:2}', '{h:int}:{m:2} {ampm}', '{h:int}{ampm}',
+    '{date} {h:int}:{m:2}', '{date}T{h:int}:{m:2}', '{date} {h:int}:{m:2}:{s:2}', '{date}T{h:int}:{m:2}:{s:2}', '{date}',
+    '{y:4}{mo:2}{d:2}{h:2}{m:2}', '{y:4}{mo:2}{d:2}', '{unix}'];
   let best = null;
   cores.forEach((core, order) => {
     const pat = pre + core + (suf && !/ampm/.test(core) ? suf : '');
@@ -3899,7 +3921,9 @@ class NightGraphCardEditor extends HTMLElement {
       ? attrCustomSeries(raw, ec.row_time, ec.row_value || pl.rowPath || '', sp, ec.row_match, ec.row_match_key)
       : attrSeries(raw, pl.timeKey, pl.valueKey, sp);
     let warn = '';
-    if (pl.mode === 'custom' && ec.row_match) {
+    const perr = pl.mode === 'custom' ? rowMatchError(ec.row_match) : null;
+    if (perr) warn += `<p class="hint warn">⚠ Can't read the pattern: ${esc(perr)}</p>`;
+    if (pl.mode === 'custom' && ec.row_match && !perr) {
       const subs = rowSubjects(raw, ec.row_match_key);
       const chk = patternCheck(subs, ec.row_match);
       const sug = suggestPattern(subs);
@@ -4351,7 +4375,7 @@ class NightGraphCardEditor extends HTMLElement {
               { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['custom', 'Custom: choose time and value yourself'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
               { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => !custom && (sh.keys.length > 0 || !!ec.attribute_value_key) },
               { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series && !custom, h: series && !sh.timeKey ? 'No time found: rows are laid out from now, one per interval.' : '' },
-              { p: P('row_match'), l: 'Pattern (optional)', t: 'text', ph: sug || (sh.isMap && !sh.first ? 'e.g. t{h}.{m}' : 'e.g. {date}T{HH}:{mm}'), rr: true, if: () => custom, h: `Matched against ${sh.isMap && !sh.first ? 'each name' : 'each row'}; {name} marks a part. Time parts: h m s, HH mm ss, yyyy MM dd, date, ampm, unix. t{h}.{m}: t13.45 = 13:45 (minutes after the dot). t{h}: t13.75 = 13.75 h = 13:45 (decimal hours). Regex works too.` },
+              { p: P('row_match'), l: 'Pattern (optional)', t: 'text', ph: sug || (sh.isMap && !sh.first ? 'e.g. t{h:int}.{m:2}' : 'e.g. {date}T{h:2}:{m:2}'), rr: true, if: () => custom, h: `Matched against ${sh.isMap && !sh.first ? 'each name' : 'each row'}. Write {part:format}. Parts: h m s, y mo d, date, ampm, unix. Formats: int, dec, 2 (digits). t{h:int}.{m:2}: t13.45 = 13:45. t{h:dec}: t13.75 = 13:45.` },
               { t: 'html', p: '', full: true, if: () => custom && !!sug && sug !== ec.row_match, html: `<div class="chips full"><span class="hint" style="margin:0">Fits your names:</span><button class="chip on" data-act="set" data-p="${P('row_match')}" data-v="${esc(sug)}">${esc(sug)}</button></div>` },
               { p: P('row_match_key'), l: 'Match the pattern against', t: 'select', o: [['', `Auto (${sh.isMap && !sh.first ? 'key' : sh.timeKey || 'key'})`]].concat(sh.keys.map((k) => [k, k])), if: () => custom && !!ec.row_match && sh.keys.length > 0 },
               { p: P('row_value'), l: 'Value of each row', t: 'expr', toks: keyToks, ph: `auto (${pl.rowPath || sh.valueKey || 'value'})`, if: () => custom, h: 'A key, or math: sun / 1000' },

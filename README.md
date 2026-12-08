@@ -263,42 +263,53 @@ The expressions are JavaScript and run in your browser, like the rest of the car
 
 ### Attribute names as keys
 
-Some sensors keep one attribute per time slot, with the time in the name: `t13.45`, `13:45`, `price_13_45`, `2026-12-09T13:45`… Set `attribute: "*"` to read every attribute of the entity as a row with `key` (the attribute's name) and `value`. Then add `row_match`, a pattern that describes the names. Write `{part}` where a part is; everything else must match exactly. Names that don't match, such as `currency`, are left out.
+Some sensors keep one attribute per time slot, with the time in the name: `t13.45`, `13:45`, `price_13_45`, `2026-12-09T13:45`… Set `attribute: "*"` to read every attribute of the entity as a row with `key` (the attribute's name) and `value`. Then add `row_match`, a pattern that describes the names. Write `{part:format}` where a part is; everything else must match exactly. Names that don't match, such as `currency`, are left out.
 
-These parts make the time on their own:
+**Part** says what the number means:
 
-| Part | Matches | Meaning |
-|---|---|---|
-| `{h}`, `{m}`, `{s}` | any number, decimals too | Hour, minute, second. Decimals carry over: `h` = 13.75 is 13:45 |
-| `{HH}`, `{mm}`, `{ss}` | exactly two digits | Hour, minute, second, e.g. `t{HH}{mm}` for `t1345` |
-| `{yyyy}`, `{MM}`, `{dd}` | four / two / two digits | Year, month, day. Parts left out are today's |
-| `{date}` | any text | A whole date, e.g. `2026-12-09` |
-| `{ampm}` | `am`, `pm`, `AM`, `PM` | 12-hour clock |
-| `{unix}` | a number | Unix time, in seconds or ms |
-| `{minutes}`, `{hours}` | any number | Same as `m` / `h`, e.g. `m{minutes}` for minutes since midnight |
+| Part | Meaning |
+|---|---|
+| `h`, `m`, `s` | Hour, minute, second. Decimals carry over: `h` = 13.75 is 13:45 |
+| `y`, `mo`, `d` | Year, month, day. Parts left out are today's |
+| `date` | A whole date, e.g. `2026-12-09` |
+| `ampm` | `am` / `pm`, for a 12-hour clock |
+| `unix` | Unix time, in seconds or ms |
+| any other name | Not a time. Use it in `row_time` or `row_value`, e.g. `{q:int}` |
 
-Some examples:
+**Format** says how it is written:
+
+| Format | Matches |
+|---|---|
+| `int` | A whole number, any length: `7`, `13` |
+| `dec` | A number with decimals: `13.75`, `13,75`, `14` |
+| `2` (any count) | Exactly that many digits: `07`, `13` |
+| `1-2` | Between one and two digits |
+| `text` | Any text |
+
+Leave out the format and the part decides: `{h}`, `{m}` and `{s}` take any number, `{date}` and other names any text.
 
 | Attribute names | Pattern |
 |---|---|
-| `t13.45` (hour.minute) | `t{h}.{m}` |
-| `t13.75` (decimal hours) | `t{h}` |
-| `13:45` | `{HH}:{mm}` or `{h}:{m}` |
-| `t1345` | `t{HH}{mm}` |
-| `price_13_45` | `price_{h}_{m}` |
-| `2026-12-09 13:45` | `{date} {h}:{m}` or `{yyyy}-{MM}-{dd} {HH}:{mm}` |
-| `1:45 PM` | `{h}:{mm} {ampm}` |
-| `slot_55` (quarter number) | `slot_{q}`, with `row_time: today + q * 15 * MIN` |
+| `t13.75` (decimal hours) | `t{h:dec}` |
+| `t13.45` (hour.minute) | `t{h:int}.{m:2}` |
+| `13:45` | `{h:2}:{m:2}` |
+| `t1345` | `t{h:2}{m:2}` |
+| `price_13_5` (no leading zero) | `price_{h:int}_{m:int}` |
+| `2026-12-09 13:45` | `{y:4}-{mo:2}-{d:2} {h:2}:{m:2}`, or `{date} {h:int}:{m:2}` |
+| `9/12 18` | `{d:1-2}/{mo:1-2} {h:int}` |
+| `1:45 PM` | `{h:int}:{m:2} {ampm}` |
+| `ts_1796745600` | `ts_{unix}` |
+| `slot_55` (quarter number) | `slot_{q:int}`, with `row_time: today + q * 15 * MIN` |
 
-**Minutes or decimal hours?** One name such as `t13.45` could mean either, so the pattern decides. `t{h}.{m}` reads the number after the dot as minutes: `t13.45` is 13:45. `t{h}` reads the whole number as hours: `t13.75` is 13.75 h, which is 13:45. The visual editor looks at all of the names and suggests a pattern that fits them; click it to use it. It also warns when a part can't be right, e.g. a "minute" of 75, and lists the names that don't match.
+**Minutes or decimal hours?** One name such as `t13.45` could mean either, so the pattern says which: `t{h:int}.{m:2}` reads 13:45, `t{h:dec}` reads 13.45 hours. The visual editor looks at all of the names and suggests a pattern that fits them; click it to use it. It also warns when a part can't be right, e.g. a "minute" of 75, and lists the names that don't match.
 
-Any other name, like `{q}` above, captures any text. All parts can be used in `row_time` and `row_value`, and `row_time` wins over the parts. A regular expression with groups also works, e.g. `^t(?<h>[\d.]+)$`; numbered groups are `g1`, `g2`… `row_match_key` matches the pattern against another key of each row instead of the name.
+All parts can be used in `row_time` and `row_value`, and `row_time` wins over the parts. A regular expression with groups also works, e.g. `^t(?<h>[\d.]+)$`; numbered groups are `g1`, `g2`… `row_match_key` matches the pattern against another key of each row instead of the name. The older names `{HH}`, `{mm}`, `{ss}`, `{yyyy}`, `{MM}` and `{dd}` (fixed digits) still work.
 
 ```yaml
 - entity: sensor.price_slots
   attribute: "*"
   attribute_list: custom
-  row_match: "t{h}.{m}"
+  row_match: "t{h:dec}"          # names like t13.75
 ```
 
 In the visual editor, pick **All attributes** under *Data source* and type the pattern. The preview shows the points it gives.

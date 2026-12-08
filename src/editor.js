@@ -179,7 +179,9 @@ class NightGraphCardEditor extends HTMLElement {
       ? attrCustomSeries(raw, ec.row_time, ec.row_value || pl.rowPath || '', sp, ec.row_match, ec.row_match_key)
       : attrSeries(raw, pl.timeKey, pl.valueKey, sp);
     let warn = '';
-    if (pl.mode === 'custom' && ec.row_match) {
+    const perr = pl.mode === 'custom' ? rowMatchError(ec.row_match) : null;
+    if (perr) warn += `<p class="hint warn">⚠ Can't read the pattern: ${esc(perr)}</p>`;
+    if (pl.mode === 'custom' && ec.row_match && !perr) {
       const subs = rowSubjects(raw, ec.row_match_key);
       const chk = patternCheck(subs, ec.row_match);
       const sug = suggestPattern(subs);
@@ -631,7 +633,7 @@ class NightGraphCardEditor extends HTMLElement {
               { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['custom', 'Custom: choose time and value yourself'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
               { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => !custom && (sh.keys.length > 0 || !!ec.attribute_value_key) },
               { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series && !custom, h: series && !sh.timeKey ? 'No time found: rows are laid out from now, one per interval.' : '' },
-              { p: P('row_match'), l: 'Pattern (optional)', t: 'text', ph: sug || (sh.isMap && !sh.first ? 'e.g. t{h}.{m}' : 'e.g. {date}T{HH}:{mm}'), rr: true, if: () => custom, h: `Matched against ${sh.isMap && !sh.first ? 'each name' : 'each row'}; {name} marks a part. Time parts: h m s, HH mm ss, yyyy MM dd, date, ampm, unix. t{h}.{m}: t13.45 = 13:45 (minutes after the dot). t{h}: t13.75 = 13.75 h = 13:45 (decimal hours). Regex works too.` },
+              { p: P('row_match'), l: 'Pattern (optional)', t: 'text', ph: sug || (sh.isMap && !sh.first ? 'e.g. t{h:int}.{m:2}' : 'e.g. {date}T{h:2}:{m:2}'), rr: true, if: () => custom, h: `Matched against ${sh.isMap && !sh.first ? 'each name' : 'each row'}. Write {part:format}. Parts: h m s, y mo d, date, ampm, unix. Formats: int, dec, 2 (digits). t{h:int}.{m:2}: t13.45 = 13:45. t{h:dec}: t13.75 = 13:45.` },
               { t: 'html', p: '', full: true, if: () => custom && !!sug && sug !== ec.row_match, html: `<div class="chips full"><span class="hint" style="margin:0">Fits your names:</span><button class="chip on" data-act="set" data-p="${P('row_match')}" data-v="${esc(sug)}">${esc(sug)}</button></div>` },
               { p: P('row_match_key'), l: 'Match the pattern against', t: 'select', o: [['', `Auto (${sh.isMap && !sh.first ? 'key' : sh.timeKey || 'key'})`]].concat(sh.keys.map((k) => [k, k])), if: () => custom && !!ec.row_match && sh.keys.length > 0 },
               { p: P('row_value'), l: 'Value of each row', t: 'expr', toks: keyToks, ph: `auto (${pl.rowPath || sh.valueKey || 'value'})`, if: () => custom, h: 'A key, or math: sun / 1000' },
