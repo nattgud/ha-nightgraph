@@ -263,19 +263,40 @@ The expressions are JavaScript and run in your browser, like the rest of the car
 
 ### Attribute names as keys
 
-Some sensors keep one attribute per time slot, e.g. `t13.75: 1.42` for 13:45. Set `attribute: "*"` to read every attribute of the entity as a row with `key` (the attribute's name) and `value`. Then add `row_match`, a pattern that picks parts out of each name:
+Some sensors keep one attribute per time slot, with the time in the name: `t13.45`, `13:45`, `price_13_45`, `2026-12-09T13:45`… Set `attribute: "*"` to read every attribute of the entity as a row with `key` (the attribute's name) and `value`. Then add `row_match`, a pattern that describes the names. Write `{part}` where a part is; everything else must match exactly. Names that don't match, such as `currency`, are left out.
 
-- Write `{name}` where a part is: `t{h}` reads `t13.75` as `h = 13.75`. Everything else must match exactly.
-- Or write a regular expression with groups, e.g. `^t(?<h>[\d.]+)$` (numbered groups are `g1`, `g2`…).
-- Rows that don't match are left out, so other attributes such as `currency` are skipped.
-- Parts named `h`/`hour`, `m`/`min`, `s`/`sec` and `date`/`day` make the time on their own (today when there is no date). Any part can also be used in `row_time` and `row_value`.
-- `row_match_key` matches the pattern against another key of each row instead of the name.
+These parts make the time on their own:
+
+| Part | Matches | Meaning |
+|---|---|---|
+| `{h}`, `{m}`, `{s}` | any number, decimals too | Hour, minute, second. Decimals carry over: `h` = 13.75 is 13:45 |
+| `{HH}`, `{mm}`, `{ss}` | exactly two digits | Hour, minute, second, e.g. `t{HH}{mm}` for `t1345` |
+| `{yyyy}`, `{MM}`, `{dd}` | four / two / two digits | Year, month, day. Parts left out are today's |
+| `{date}` | any text | A whole date, e.g. `2026-12-09` |
+| `{ampm}` | `am`, `pm`, `AM`, `PM` | 12-hour clock |
+| `{unix}` | a number | Unix time, in seconds or ms |
+| `{minutes}`, `{hours}` | any number | Same as `m` / `h`, e.g. `m{minutes}` for minutes since midnight |
+
+Some examples:
+
+| Attribute names | Pattern |
+|---|---|
+| `t13.45` (hour.minute) | `t{h}.{m}` |
+| `t13.75` (decimal hours) | `t{h}` |
+| `13:45` | `{HH}:{mm}` or `{h}:{m}` |
+| `t1345` | `t{HH}{mm}` |
+| `price_13_45` | `price_{h}_{m}` |
+| `2026-12-09 13:45` | `{date} {h}:{m}` or `{yyyy}-{MM}-{dd} {HH}:{mm}` |
+| `1:45 PM` | `{h}:{mm} {ampm}` |
+| `slot_55` (quarter number) | `slot_{q}`, with `row_time: today + q * 15 * MIN` |
+
+Any other name, like `{q}` above, captures any text. All parts can be used in `row_time` and `row_value`, and `row_time` wins over the parts. A regular expression with groups also works, e.g. `^t(?<h>[\d.]+)$`; numbered groups are `g1`, `g2`… `row_match_key` matches the pattern against another key of each row instead of the name.
 
 ```yaml
 - entity: sensor.price_slots
   attribute: "*"
   attribute_list: custom
-  row_match: "t{h}"
+  row_match: "t{h}.{m}"
 ```
 
 In the visual editor, pick **All attributes** under *Data source* and type the pattern. The preview shows the points it gives.

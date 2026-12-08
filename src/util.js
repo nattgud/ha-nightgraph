@@ -660,7 +660,52 @@ function rowExpr(expr, row, vars) {
 
 const ROW_MATCH_CACHE = new Map();
 
+/* Time parts a pattern can name. Two letters = exactly two digits (as in date formats); the others take any number. */
+const PART_NUM = '\\d+(?:[.,]\\d+)?';
+const PART_RE = {
+  yyyy: '\\d{4}', yy: '\\d{2}', MM: '\\d{2}', dd: '\\d{2}', HH: '\\d{2}', hh: '\\d{2}', mm: '\\d{2}', ss: '\\d{2}',
+  year: '\\d{2,4}', month: '\\d{1,2}', h: PART_NUM, hour: PART_NUM, hours: PART_NUM, H: PART_NUM,
+  m: PART_NUM, min: PART_NUM, minute: PART_NUM, minutes: PART_NUM,
+  s: PART_NUM, sec: PART_NUM, second: PART_NUM, seconds: PART_NUM,
+  ampm: '[AaPp]\\.?[Mm]\\.?', unix: PART_NUM, epoch: PART_NUM,
+};
+const PART_KEYS = {
+  year: ['yyyy', 'yy', 'year'], month: ['MM', 'month'], day: ['dd', 'day'],
+  hour: ['h', 'hour', 'hours', 'HH', 'hh', 'H'], min: ['m', 'min', 'minute', 'minutes', 'mm'], sec: ['s', 'sec', 'second', 'seconds', 'ss'],
+};
+
+/** The time that a pattern's parts describe, or null when they name none.
+ *  Missing date parts are today's; decimals carry over (h 13.75 = 13:45, m 1.5 = 1 min 30 s). */
+function partsTime(parts) {
+  const P = (ks) => { for (const k of ks) if (parts[k] != null && parts[k] !== '') return parts[k]; return null; };
+  const unix = P(['unix', 'epoch']);
+  if (unix != null && Number.isFinite(+unix)) return +unix < 1e11 ? +unix * 1000 : +unix;
+  let date = P(['date']);
+  let day = P(PART_KEYS.day);
+  // "day" holding a whole date, as before
+  if (day != null && !/^\d{1,2}$/.test(String(day))) { date = date ?? day; day = null; }
+  const y = P(PART_KEYS.year), mo = P(PART_KEYS.month);
+  let h = P(PART_KEYS.hour);
+  const m = P(PART_KEYS.min), s = P(PART_KEYS.sec), ap = P(['ampm']);
+  if ([date, day, y, mo, h, m, s].every((x) => x == null)) return null;
+  let d0 = date != null ? attrTime(date) : Date.now();
+  if (d0 == null) return null;
+  if (y != null || mo != null || day != null) {
+    const d = new Date(d0);
+    const yr = y == null ? d.getFullYear() : +y < 100 ? 2000 + +y : +y;
+    d0 = new Date(yr, mo == null ? d.getMonth() : +mo - 1, day == null ? d.getDate() : +day).getTime();
+  }
+  h = +h || 0;
+  if (ap != null) {
+    const pm = /^p/i.test(String(ap));
+    if (pm && h < 12) h += 12;
+    if (!pm && h >= 12 && h < 13) h -= 12;
+  }
+  return startOfDay(d0) + h * HOUR + (+m || 0) * MIN + (+s || 0) * 1000;
+}
+
 /** A row pattern as a RegExp. "t{h}" style: {name} captures a part, everything else is literal, the whole text must match.
+ *  Time parts (h, mm, yyyy…) only match digits, so t{h}.{m} reads t13.45 as 13:45. Any other name captures any text.
  *  Anything else is a regular expression ("^t(?<h>[\d.]+)$", or "/…/i" with flags). Null when empty or invalid. */
 function rowMatcher(p) {
   if (p == null || String(p).trim() === '') return null;
@@ -669,7 +714,15 @@ function rowMatcher(p) {
   let re = null;
   try {
     if (/\{[A-Za-z_$][\w$]*\}/.test(p)) {
-      const src = p.split(/(\{[A-Za-z_$][\w$]*\})/).map((x) => (/^\{.+\}$/.test(x) ? `(?<${x.slice(1, -1)}>.+?)` : x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))).join('');
+      const seen = new Set();
+      const src = p.split(/(\{[A-Za-z_$][\w$]*\})/).map((x) => {
+        if (!/^\{.+\}$/.test(x)) return x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        const name = x.slice(1, -1);
+        const body = PART_RE[name] || '.+?';
+        if (seen.has(name)) return `(?:${body})`;
+        seen.add(name);
+        return `(?<${name}>${body})`;
+      }).join('');
       re = new RegExp(`^${src}$`);
     } else {
       const sl = p.match(/^\/(.+)\/([a-z]*)$/);
@@ -690,6 +743,12 @@ function rowMatchNames(p) {
   const names = [...re.source.matchAll(/\(\?<([A-Za-z_$][\w$]*)>/g)].map((x) => x[1]);
   const groups = new RegExp(re.source + '|').exec('').length - 1;
   return names.length ? names : Array.from({ length: groups }, (_, i) => `g${i + 1}`);
+}
+
+/** True when a pattern names a time part, so it gives each row's time on its own. */
+function patternHasTime(p) {
+  const time = new Set(['date', 'unix', 'epoch', ...Object.values(PART_KEYS).flat()]);
+  return rowMatchNames(p).some((n) => time.has(n));
 }
 
 /** A captured text as a number when it is one ("13.75", "13,75"), else the text. */
@@ -730,17 +789,12 @@ function attrCustomSeries(raw, timeExpr, valueExpr, spacing, match, matchKey) {
     const i = re ? n : ri;
     const vars = { ...base, row, i, value: isObj ? row.value : row, ...parts };
     let t;
-    // parts named date / h / m / s make the time on their own
-    const P = (...ks) => { for (const k of ks) if (parts[k] != null && parts[k] !== '') return parts[k]; return null; };
-    const ph = P('h', 'hour', 'hours');
-    const pm = P('m', 'min', 'minute', 'minutes');
-    const ps = P('s', 'sec', 'second', 'seconds');
-    const pd = P('date', 'day');
+    // time parts in the pattern (date, h, m, yyyy…) make the time on their own
+    const pt = re ? partsTime(parts) : null;
     if (timeExpr != null && String(timeExpr).trim() !== '') {
       t = attrTime(rowExpr(timeExpr, row, vars));
-    } else if (ph != null || pm != null || pd != null) {
-      const d0 = pd != null ? attrTime(pd) : base.today;
-      t = d0 == null ? null : startOfDay(d0) + (+ph || 0) * HOUR + (+pm || 0) * MIN + (+ps || 0) * 1000;
+    } else if (pt != null) {
+      t = pt;
     } else {
       const tk = row && typeof row === 'object' && !Array.isArray(row) ? attrTimeKey(row) : null;
       t = tk ? attrTime(getAttr(row, tk)) : Array.isArray(row) ? attrTime(row[0]) : sp.start + i * sp.step;
