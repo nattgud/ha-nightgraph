@@ -27,6 +27,8 @@
   .panel { background: var(--card-background-color); border: 1px solid var(--divider-color); border-radius: 12px; padding: 16px; }
   pre { font-size: 11px; white-space: pre-wrap; color: var(--secondary-text-color); max-height: 200px; overflow: auto; }
   button { font: inherit; }
+  body.shot { overflow: hidden; }
+  body.shot .grid { grid-template-columns: repeat(3, 1fr); }
 </style>
 </head>
 <body>
@@ -245,6 +247,24 @@ setInterval(() => {
   for (const c of cards) c.hass = hass;
   editor.hass = hass;
 }, 3000);
+
+// screenshot mode for the README images: ?shot=cards or ?shot=editor
+const shot = new URLSearchParams(location.search).get('shot');
+if (shot) {
+  document.body.classList.add('shot');
+  document.querySelector('h1').hidden = true;
+  if (shot === 'cards') {
+    document.querySelector('.editor-wrap').style.display = 'none';
+    [...document.getElementById('cards').children].slice(9).forEach((el) => el.remove());
+  } else {
+    document.getElementById('cards').style.display = 'none';
+    document.getElementById('yaml').hidden = true;
+    editor._tab = 'entities';
+    editor._render();
+    // a taller preview, so it lines up with the editor
+    preview.setConfig({ ...editCfg, height: 594 });
+  }
+}
 
 window.addEventListener('hass-more-info', (e) => console.log('more-info', e.detail));
 </script>

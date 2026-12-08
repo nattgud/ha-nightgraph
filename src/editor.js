@@ -29,7 +29,7 @@ const OPT = {
   stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
   aggregate: [['auto', 'Auto'], ['mean', 'Mean (time weighted)'], ['min', 'Min'], ['max', 'Max'], ['median', 'Median'], ['first', 'First'], ['last', 'Last'], ['sum', 'Sum of samples'], ['delta', 'Delta (increase, for counters)'], ['count', 'Count of changes']],
   curve: [['smooth', 'Smooth'], ['linear', 'Linear'], ['step', 'Step']],
-  legend_position: [['bottom', 'Bottom'], ['top', 'Top']],
+  legend_position: [['bottom', 'Bottom'], ['top', 'Top'], ['none', 'None (hidden)']],
   series_type: [['', 'Same as chart'], ['line', 'Line'], ['area', 'Area'], ['bar', 'Bar']],
   axis: [['left', 'Left'], ['right', 'Right']],
   scheme: [['mono', 'Entity color'], ['thermal', 'Thermal'], ['viridis', 'Viridis'], ['night', 'Night'], ['ocean', 'Ocean'], ['fire', 'Fire']],
@@ -672,6 +672,7 @@ class NightGraphCardEditor extends HTMLElement {
         html += this._sec(`${i}:vis`, 'Visibility', null, [
           { p: P('hide_in_graph'), l: 'Only in header (hide in graph)', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hidden },
           { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hide_in_graph },
+          { p: P('hide_in_legend'), l: 'Hide in legend', t: 'bool', if: () => !['gauge', 'sparkline'].includes(type) && !ec.hide_in_graph },
           { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() && !ec.hide_in_graph },
           { p: P('hidden'), l: 'Hidden', t: 'bool' },
         ]);
@@ -844,6 +845,7 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'brush.enabled', l: 'Brush: small overview chart below (drag to choose what the main chart shows)', t: 'bool', full: true, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
       { p: 'brush.height', l: 'Brush height (px)', t: 'number', min: 24, max: 400, step: 4, ph: '60', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
       { p: 'brush.selection_span', l: 'Brush start window', t: 'text', ph: 'e.g. 6h, 2d (empty = all)', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
+      { p: 'brush.selection_start', l: 'Brush window position', t: 'select', o: [['', 'At the end (default)'], ['start', 'At the start'], ['now', 'From now and ahead'], ['until_now', 'Up to now'], ['center', 'Now in the middle']], if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() && !!this._val('brush.selection_span') },
       { p: 'animate', l: 'Animations', t: 'bool' },
       { p: 'transparent', l: 'Transparent card background', t: 'bool' },
       { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },

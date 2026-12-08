@@ -1,7 +1,7 @@
-/*! NightGraph v1.8.6 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.8.7 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.8.6';
+const NG_VERSION = '1.8.7';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -196,6 +196,19 @@ function pxSize(v, base) {
   const u = t.replace(/^[\d.]+/, '').toLowerCase();
   const px = u === 'px' ? n : u === '%' ? base * n / 100 : u === 'pt' ? n * 4 / 3 : u === 'em' || u === 'rem' ? base * n : base;
   return clamp(px, 6, 48);
+}
+
+/** Where the brush window starts: [from, to] for a window `span` long inside start…end.
+ *  where: end (default, the latest part), start, now (from now and ahead), until_now (up to now), center (now in the middle). */
+function brushWindow(where, span, start, end, now) {
+  const w = String(where || 'end').trim().toLowerCase();
+  let a = w === 'start' ? start
+    : w === 'now' ? now
+      : w === 'until_now' ? now - span
+        : w === 'center' ? now - span / 2
+          : end - span;
+  a = clamp(a, start, Math.max(start, end - span));
+  return [a, a + span];
 }
 
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
@@ -3727,12 +3740,14 @@ class NightGraphCard extends HTMLElement {
     }
 
     // legend
-    const legendOn = show.legend && kind !== 'gauge' && kind !== 'sparkline';
+    // (legend_position: none hides it, like show.legend: false)
+    const legendOn = show.legend && show.legend_position !== 'none' && kind !== 'gauge' && kind !== 'sparkline';
     const top = show.legend_position === 'top';
     const legendEl = top ? this.$.legendTop : this.$.legendBottom;
     (top ? this.$.legendBottom : this.$.legendTop).hidden = true;
-    legendEl.hidden = !legendOn;
-    if (legendOn) legendEl.innerHTML = this._legendHtml(model);
+    const legendHtml = legendOn ? this._legendHtml(model) : '';
+    legendEl.hidden = !legendHtml;
+    if (legendHtml) legendEl.innerHTML = legendHtml;
 
     // messages
     if (!c.entities.length) this._showMsg('Add an entity to get started');
@@ -3749,7 +3764,10 @@ class NightGraphCard extends HTMLElement {
     if (c.brush && c.brush.enabled && !this._brushInit && !this._loading && !this._noData(model)) {
       this._brushInit = true;
       const span = parseDuration(c.brush.selection_span);
-      if (span && span < model.end - model.start) this.chart._setZoom(model.end - span, model.end);
+      if (span && span < model.end - model.start) {
+        const [a] = brushWindow(c.brush.selection_start, span, model.start, model.end, Date.now());
+        this.chart._setZoom(a, a + span);
+      }
     }
   }
 
@@ -3765,6 +3783,7 @@ class NightGraphCard extends HTMLElement {
   }
 
   _legendHtml(model) {
+    const c = this._config;
     const L = model.locale;
     if (model.kind === 'heatmap') {
       const hm = model.heatmap;
@@ -3773,7 +3792,7 @@ class NightGraphCard extends HTMLElement {
       return `<div class="li"><span>${esc(fmtNum(hm.min, hm.decimals, L))}</span><span class="grad" style="background:${grad}"></span><span>${esc(fmtNum(hm.max, hm.decimals, L))} ${esc(hm.unit || '')}</span></div>`;
     }
     const total = model.kind === 'pie' ? model.series.filter((s) => !s.hidden && s.value > 0).reduce((a, s) => a + s.value, 0) : 0;
-    return model.series.filter((s) => !s.headerOnly).map((s) => {
+    return model.series.filter((s) => !s.headerOnly && !(c.entities[+s.id] || {}).hide_in_legend).map((s) => {
       const off = this._hiddenRuntime.has(s.id);
       let extra = '';
       if (model.kind === 'pie') {
@@ -3839,7 +3858,7 @@ const OPT = {
   stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
   aggregate: [['auto', 'Auto'], ['mean', 'Mean (time weighted)'], ['min', 'Min'], ['max', 'Max'], ['median', 'Median'], ['first', 'First'], ['last', 'Last'], ['sum', 'Sum of samples'], ['delta', 'Delta (increase, for counters)'], ['count', 'Count of changes']],
   curve: [['smooth', 'Smooth'], ['linear', 'Linear'], ['step', 'Step']],
-  legend_position: [['bottom', 'Bottom'], ['top', 'Top']],
+  legend_position: [['bottom', 'Bottom'], ['top', 'Top'], ['none', 'None (hidden)']],
   series_type: [['', 'Same as chart'], ['line', 'Line'], ['area', 'Area'], ['bar', 'Bar']],
   axis: [['left', 'Left'], ['right', 'Right']],
   scheme: [['mono', 'Entity color'], ['thermal', 'Thermal'], ['viridis', 'Viridis'], ['night', 'Night'], ['ocean', 'Ocean'], ['fire', 'Fire']],
@@ -4482,6 +4501,7 @@ class NightGraphCardEditor extends HTMLElement {
         html += this._sec(`${i}:vis`, 'Visibility', null, [
           { p: P('hide_in_graph'), l: 'Only in header (hide in graph)', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hidden },
           { p: P('hide_state'), l: 'Hide in header', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && !ec.hide_in_graph },
+          { p: P('hide_in_legend'), l: 'Hide in legend', t: 'bool', if: () => !['gauge', 'sparkline'].includes(type) && !ec.hide_in_graph },
           { p: P('hide_in_brush'), l: 'Hide in brush', t: 'bool', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() && !ec.hide_in_graph },
           { p: P('hidden'), l: 'Hidden', t: 'bool' },
         ]);
@@ -4654,6 +4674,7 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'brush.enabled', l: 'Brush: small overview chart below (drag to choose what the main chart shows)', t: 'bool', full: true, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
       { p: 'brush.height', l: 'Brush height (px)', t: 'number', min: 24, max: 400, step: 4, ph: '60', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
       { p: 'brush.selection_span', l: 'Brush start window', t: 'text', ph: 'e.g. 6h, 2d (empty = all)', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },
+      { p: 'brush.selection_start', l: 'Brush window position', t: 'select', o: [['', 'At the end (default)'], ['start', 'At the start'], ['now', 'From now and ahead'], ['until_now', 'Up to now'], ['center', 'Now in the middle']], if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() && !!this._val('brush.selection_span') },
       { p: 'animate', l: 'Animations', t: 'bool' },
       { p: 'transparent', l: 'Transparent card background', t: 'bool' },
       { p: 'click_opens_more_info', l: 'Click opens entity details', t: 'bool' },

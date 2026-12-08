@@ -834,12 +834,14 @@ class NightGraphCard extends HTMLElement {
     }
 
     // legend
-    const legendOn = show.legend && kind !== 'gauge' && kind !== 'sparkline';
+    // (legend_position: none hides it, like show.legend: false)
+    const legendOn = show.legend && show.legend_position !== 'none' && kind !== 'gauge' && kind !== 'sparkline';
     const top = show.legend_position === 'top';
     const legendEl = top ? this.$.legendTop : this.$.legendBottom;
     (top ? this.$.legendBottom : this.$.legendTop).hidden = true;
-    legendEl.hidden = !legendOn;
-    if (legendOn) legendEl.innerHTML = this._legendHtml(model);
+    const legendHtml = legendOn ? this._legendHtml(model) : '';
+    legendEl.hidden = !legendHtml;
+    if (legendHtml) legendEl.innerHTML = legendHtml;
 
     // messages
     if (!c.entities.length) this._showMsg('Add an entity to get started');
@@ -856,7 +858,10 @@ class NightGraphCard extends HTMLElement {
     if (c.brush && c.brush.enabled && !this._brushInit && !this._loading && !this._noData(model)) {
       this._brushInit = true;
       const span = parseDuration(c.brush.selection_span);
-      if (span && span < model.end - model.start) this.chart._setZoom(model.end - span, model.end);
+      if (span && span < model.end - model.start) {
+        const [a] = brushWindow(c.brush.selection_start, span, model.start, model.end, Date.now());
+        this.chart._setZoom(a, a + span);
+      }
     }
   }
 
@@ -872,6 +877,7 @@ class NightGraphCard extends HTMLElement {
   }
 
   _legendHtml(model) {
+    const c = this._config;
     const L = model.locale;
     if (model.kind === 'heatmap') {
       const hm = model.heatmap;
@@ -880,7 +886,7 @@ class NightGraphCard extends HTMLElement {
       return `<div class="li"><span>${esc(fmtNum(hm.min, hm.decimals, L))}</span><span class="grad" style="background:${grad}"></span><span>${esc(fmtNum(hm.max, hm.decimals, L))} ${esc(hm.unit || '')}</span></div>`;
     }
     const total = model.kind === 'pie' ? model.series.filter((s) => !s.hidden && s.value > 0).reduce((a, s) => a + s.value, 0) : 0;
-    return model.series.filter((s) => !s.headerOnly).map((s) => {
+    return model.series.filter((s) => !s.headerOnly && !(c.entities[+s.id] || {}).hide_in_legend).map((s) => {
       const off = this._hiddenRuntime.has(s.id);
       let extra = '';
       if (model.kind === 'pie') {

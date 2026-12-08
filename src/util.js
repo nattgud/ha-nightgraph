@@ -193,6 +193,19 @@ function pxSize(v, base) {
   return clamp(px, 6, 48);
 }
 
+/** Where the brush window starts: [from, to] for a window `span` long inside start…end.
+ *  where: end (default, the latest part), start, now (from now and ahead), until_now (up to now), center (now in the middle). */
+function brushWindow(where, span, start, end, now) {
+  const w = String(where || 'end').trim().toLowerCase();
+  let a = w === 'start' ? start
+    : w === 'now' ? now
+      : w === 'until_now' ? now - span
+        : w === 'center' ? now - span / 2
+          : end - span;
+  a = clamp(a, start, Math.max(start, end - span));
+  return [a, a + span];
+}
+
 /** Threshold color strength from a percentage (0–100). Missing or invalid means 100 %. */
 function thStrength(pct) {
   const n = parseFloat(pct);

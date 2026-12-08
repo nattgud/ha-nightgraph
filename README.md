@@ -156,7 +156,7 @@ entities:
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |
 | `zoom` | `true` | Zoom by dragging with the mouse, the scroll wheel or pinching on touch screens. Drag with one finger to pan a zoomed chart, horizontal scroll pans too. Double-click or double-tap resets |
 | `zoom_wheel` | `always` | Scroll wheel zoom: `always`, `ctrl` (only with Ctrl/⌘ held) or `off`. When the chart is fully zoomed out, scrolling down scrolls the page |
-| `brush` | off | Small overview chart below the main chart (line/area/bar), like a "brush". Off unless you turn it on: `brush: true` or `brush: { height: 60, selection_span: 6h }`. Drag the window or its edges, drag or click elsewhere to pick a new one. `selection_span` is the window shown at start (`30min`, `6h`, `2d`, `1w`, or hours as a number); empty shows everything |
+| `brush` | off | Small overview chart below the main chart (line/area/bar), like a "brush". Off unless you turn it on: `brush: true` or `brush: { height: 60, selection_span: 6h }`. Drag the window or its edges, drag or click elsewhere to pick a new one. `selection_span` is the window shown at start (`30min`, `6h`, `2d`, `1w`, or hours as a number); empty shows everything. `selection_start` is where that window sits: `end` (default, the latest part), `start`, `now` (from now and ahead, handy with future values), `until_now` (up to now) or `center` (now in the middle) |
 | `animate` | `true` | Entry animations |
 | `transparent` | `false` | No card background |
 | `click_opens_more_info` | `true` | |
@@ -170,7 +170,7 @@ entities:
 | `donut_width` / `donut_label` | | Ring width (0–1) and center text |
 | `show` | | See below |
 
-`show` options: `header`, `states`, `legend`, `legend_position` (`bottom`/`top`), `legend_values`, `tooltip`, `grid`, `x_axis`, `y_axis`, `points`, `min_max`, `average`, `thresholds`, `threshold_bands`, `glow`, `pie_labels`.
+`show` options: `header`, `states`, `legend`, `legend_position` (`bottom`/`top`/`none`; `none` hides the legend), `legend_values`, `tooltip`, `grid`, `x_axis`, `y_axis`, `points`, `min_max`, `average`, `thresholds`, `threshold_bands`, `glow`, `pie_labels`.
 
 ### Entity
 
@@ -196,6 +196,7 @@ entities:
 | `min`, `max` | Gauge range for this entity |
 | `hidden`, `hide_state` | Hide the series, or only its value in the header |
 | `hide_in_graph` | Show the value in the header only: the series isn't drawn, and it's left out of the legend, the axes and the brush |
+| `hide_in_legend` | Leave this entity out of the legend (it's still drawn) |
 | `hide_in_brush` | Leave this entity out of the brush overview (in the editor: *Appearance* → *Entities in the brush*) |
 
 ### Attributes
