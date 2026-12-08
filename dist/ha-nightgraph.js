@@ -1,7 +1,7 @@
-/*! NightGraph v1.5.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.6.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.5.0';
+const NG_VERSION = '1.6.0';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -460,7 +460,8 @@ function splitRowPath(attrs, path) {
 
 /** How an entity reads its attribute: the path to the value or list, how a list is used
  *  ('' = average, a reducer, or 'series'), and the value / time keys inside each row.
- *  "list[*].key" plots key for every row over time when the rows carry a time; set attribute_list to change that. */
+ *  "list[*].key" plots key for every row over time; set attribute_list to reduce the rows instead.
+ *  Rows without a time are laid out from now, one per attribute_interval (see attrSeries). */
 function attrPlan(attrs, ec) {
   const base = { path: ec.attribute, mode: ec.attribute_list || '', valueKey: ec.attribute_value_key, timeKey: ec.attribute_time_key, rowPath: null };
   const w = splitRowPath(attrs, ec.attribute);
@@ -469,10 +470,11 @@ function attrPlan(attrs, ec) {
   const timed = Array.isArray(rows) && rows.some((r) => attrTimeKey(parseJsonish(r), ec.attribute_time_key));
   return {
     path: w.list,
-    mode: ec.attribute_list || (timed ? 'series' : ''),
+    mode: ec.attribute_list || 'series',
     valueKey: ec.attribute_value_key || w.row || undefined,
     timeKey: ec.attribute_time_key,
     rowPath: w.row,
+    timed,
   };
 }
 
@@ -559,7 +561,7 @@ function attrNumber(raw, how, valueKey) {
 
 /** Read a list attribute as a time series: [[t, v], ...] sorted by time.
  *  Accepts lists of objects ({start, value}), lists of [time, value] pairs, and {time: value} objects. */
-function attrSeries(raw, timeKey, valueKey) {
+function attrSeries(raw, timeKey, valueKey, spacing) {
   raw = parseJsonish(raw);
   if (raw == null || typeof raw !== 'object') return [];
   let items = raw;
@@ -585,7 +587,32 @@ function attrSeries(raw, timeKey, valueKey) {
     }
     if (t != null) out.push([t, v]);
   }
+  // no row carries a time: lay the rows out from `spacing.start`, one every `spacing.step` ms
+  if (!out.length && spacing && spacing.step > 0 && Array.isArray(items)) {
+    items.forEach((it, i) => {
+      it = parseJsonish(it);
+      let v;
+      if (it != null && typeof it === 'object' && !Array.isArray(it)) {
+        const vk = attrValueKey(it, valueKey);
+        v = vk ? looseNumber(getAttr(it, vk)) : null;
+      } else {
+        v = looseNumber(it);
+      }
+      out.push([spacing.start + i * spacing.step, v]);
+    });
+  }
   return out.sort((a, b) => a[0] - b[0]);
+}
+
+/** Y axes per unit (axes_by_unit): the first unit gets the left axis, the second the right one,
+ *  every further unit an extra axis named after it. `units` holds one entry per entity, null for one with its own axis. */
+function unitAxisKeys(units) {
+  const seen = new Map();
+  return units.map((u) => {
+    if (u == null) return null;
+    if (!seen.has(u)) seen.set(u, seen.size === 0 ? 'left' : seen.size === 1 ? 'right' : (u || 'no unit'));
+    return seen.get(u);
+  });
 }
 
 function binarySearch(points, t) {
@@ -611,6 +638,13 @@ function easeOutCubic(t) { return 1 - (1 - t) ** 3; }
  *   theme: { text, sub, grid, bg, font }
  *   locale, opt (normalized card config), series[], start, end, ...
  * ------------------------------------------------------------------------- */
+
+/** Which Y axis a series uses: 'left' (default), 'right', or the name of an extra axis. */
+function axisKeyOf(s) {
+  const a = s && s.axis;
+  if (a == null || a === '' || a === 'left') return 'left';
+  return a === 'right' ? 'right' : String(a);
+}
 
 class NGChart {
   constructor(canvas) {
@@ -985,13 +1019,21 @@ class NGChart {
 
     /* --- y domains --- */
     const axes = {
-      left: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis || {} },
-      right: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis_right || {} },
+      left: { key: 'left', min: Infinity, max: -Infinity, used: false, cfg: o.y_axis || {}, side: 'left' },
+      right: { key: 'right', min: Infinity, max: -Infinity, used: false, cfg: o.y_axis_right || {}, side: 'right' },
     };
-    const stackAcc = { left: new Map(), right: new Map() };
+    // extra, named axes ("axis: power"), in the order their series appear
+    for (const s of m.series) {
+      const k = axisKeyOf(s);
+      if (axes[k]) continue;
+      const cfg = (o.y_axes && typeof o.y_axes === 'object' && o.y_axes[k]) || {};
+      axes[k] = { key: k, min: Infinity, max: -Infinity, used: false, cfg, named: true, side: cfg.side === 'left' || cfg.side === 'right' ? cfg.side : null };
+    }
+    const stackAcc = {};
     for (const s of vis) {
-      const ax = axes[s.axis === 'right' ? 'right' : 'left'];
+      const ax = axes[axisKeyOf(s)];
       ax.used = true;
+      (ax.series = ax.series || []).push(s);
       const pts = s.points;
       const iStart = Math.max(0, binarySearch(pts, x0));
       for (let i = iStart; i < pts.length; i++) {
@@ -1000,7 +1042,7 @@ class NGChart {
         const v = pt[1];
         if (v == null) continue;
         if (s.type === 'bar' && stacked) {
-          const acc = stackAcc[s.axis === 'right' ? 'right' : 'left'];
+          const acc = stackAcc[ax.key] || (stackAcc[ax.key] = new Map());
           const cur = acc.get(pt[0]) || [0, 0];
           if (v >= 0) cur[0] += v; else cur[1] += v;
           acc.set(pt[0], cur);
@@ -1032,9 +1074,21 @@ class NGChart {
     const bottom = showX ? 22 : spark ? 2 : 6;
     const plotH = Math.max(10, H - top - bottom);
     const tickCount = Math.max(2, Math.floor(plotH / 42));
-    for (const k of ['left', 'right']) {
+    const named = Object.values(axes).filter((a) => a.named && a.used);
+    // named axes without a side go to the side with fewer axes (right on a tie)
+    for (const a of named) {
+      if (a.side) continue;
+      const n = (sd) => Object.values(axes).filter((b) => b.used && b.side === sd).length;
+      a.side = n('left') < n('right') ? 'left' : 'right';
+    }
+    // with several axes, each one gets a title (its label or unit) in its series' color
+    const multi = named.length > 0 && !spark;
+    for (const k of Object.keys(axes)) {
       const ax = axes[k];
       if (!ax.used) continue;
+      const own = ax.series || [];
+      ax.color = own.length && own.every((x) => x.color === own[0].color) ? own[0].color : null;
+      ax.title = multi ? String(ax.cfg.label != null ? ax.cfg.label : ax.cfg.unit || (own[0] && own[0].unit) || (ax.named ? k : '')) : '';
       let mn = ax.min;
       let mx = ax.max;
       if (!isFinite(mn)) { mn = 0; mx = 1; }
@@ -1053,22 +1107,37 @@ class NGChart {
       const unit = ax.cfg.unit ? ' ' + ax.cfg.unit : '';
       ax.labels = ax.ticks.map((v) => fmtTick(v, ax.step, m.locale, ax.cfg.decimals) + unit);
       ax.width = showY ? Math.ceil(Math.max(0, ...ax.labels.map((l) => ctx.measureText(l).width))) + 10 : 0;
+      if (showY && ax.title) {
+        ctx.font = this._font(10, 600);
+        ax.width = Math.max(ax.width, Math.ceil(ctx.measureText(ax.title).width) + 6);
+      }
     }
+    // stack the axes on each side, the main left / right axis innermost
+    const sideAxes = (sd) => [axes[sd]].concat(named.filter((a) => a.side === sd)).filter((a) => a.used && a.side === sd);
+    const leftAxes = sideAxes('left');
+    const rightAxes = sideAxes('right');
+    const sideW = (list) => list.reduce((acc, a) => acc + a.width + 4, 0);
     const plot = {
-      l: axes.left.used && showY ? axes.left.width + 4 : spark ? 0 : 6,
-      r: W - (axes.right.used && showY ? axes.right.width + 4 : spark ? 0 : 6),
-      t: top,
+      l: leftAxes.length && showY ? sideW(leftAxes) : spark ? 0 : 6,
+      r: W - (rightAxes.length && showY ? sideW(rightAxes) : spark ? 0 : 6),
+      t: top + (multi && showY ? 12 : 0),
       b: top + plotH,
     };
+    {
+      let off = 0;
+      for (const a of leftAxes) { a.x = plot.l - off - 6; off += a.width + 4; }
+      off = 0;
+      for (const a of rightAxes) { a.x = plot.r + off + 6; off += a.width + 4; }
+    }
     plot.w = Math.max(1, plot.r - plot.l);
     plot.h = plot.b - plot.t;
     const X = (t) => plot.l + ((t - x0) / (x1 - x0)) * plot.w;
     const tAt = (x) => x0 + ((x - plot.l) / plot.w) * (x1 - x0);
     const Y = (ax, v) => plot.b - ((v - ax.min) / (ax.max - ax.min)) * plot.h;
-    const axOf = (s) => axes[s.axis === 'right' ? 'right' : 'left'];
+    const axOf = (s) => axes[axisKeyOf(s)];
 
     /* --- grid --- */
-    const gridAx = axes.left.used ? axes.left : axes.right;
+    const gridAx = axes.left.used ? axes.left : axes.right.used ? axes.right : named[0] || axes.left;
     const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / 56)));
     if (show.grid && !spark) {
       ctx.strokeStyle = T.grid;
@@ -1387,22 +1456,24 @@ class NGChart {
     ctx.fillStyle = T.sub;
     if (showY) {
       ctx.textBaseline = 'middle';
-      if (axes.left.used) {
-        ctx.textAlign = 'right';
-        axes.left.ticks.forEach((v, i) => {
-          const y = Y(axes.left, v);
+      for (const ax of leftAxes.concat(rightAxes)) {
+        ctx.font = this._font(fontPx);
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = ax.side === 'left' ? 'right' : 'left';
+        ctx.fillStyle = multi && ax.color ? ax.color : T.sub;
+        ax.ticks.forEach((v, i) => {
+          const y = Y(ax, v);
           if (y < 4 || y > H - 4) return;
-          ctx.fillText(axes.left.labels[i], plot.l - 6, y);
+          ctx.fillText(ax.labels[i], ax.x, y);
         });
+        if (ax.title) {
+          ctx.font = this._font(10, 600);
+          ctx.textBaseline = 'top';
+          ctx.fillText(ax.title, ax.x, 1);
+        }
       }
-      if (axes.right.used) {
-        ctx.textAlign = 'left';
-        axes.right.ticks.forEach((v, i) => {
-          const y = Y(axes.right, v);
-          if (y < 4 || y > H - 4) return;
-          ctx.fillText(axes.right.labels[i], plot.r + 6, y);
-        });
-      }
+      ctx.font = this._font(fontPx);
+      ctx.fillStyle = T.sub;
     }
     if (showX) {
       ctx.textBaseline = 'top';
@@ -1568,7 +1639,7 @@ class NGChart {
     // y domain per axis over the full range
     const dom = {};
     for (const s of series) {
-      const k = s.axis === 'right' ? 'right' : 'left';
+      const k = axisKeyOf(s);
       const d = dom[k] || (dom[k] = { min: Infinity, max: -Infinity });
       for (const p of s.points) {
         const v = p[1];
@@ -1590,14 +1661,14 @@ class NGChart {
     }
     const BX = (t) => b.l + ((t - s0) / (s1 - s0)) * b.w;
     const BY = (s, v) => {
-      const d = dom[s.axis === 'right' ? 'right' : 'left'];
+      const d = dom[axisKeyOf(s)];
       return b.b - 3 - ((v - d.min) / (d.max - d.min)) * (b.h - 6);
     };
 
     for (const s of series) {
       if (s.type === 'bar') {
         ctx.fillStyle = rgba(s.color, 0.6);
-        const y0 = BY(s, clamp(0, dom[s.axis === 'right' ? 'right' : 'left'].min, Infinity));
+        const y0 = BY(s, clamp(0, dom[axisKeyOf(s)].min, Infinity));
         for (const p of s.points) {
           if (p[1] == null) continue;
           const xa = BX(p[0]);
@@ -2947,7 +3018,16 @@ class NightGraphCard extends HTMLElement {
     const st = this._hass && this._hass.states[ec.entity];
     if (!st) return [];
     const pl = attrPlan(st.attributes, ec);
-    return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey);
+    return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey, this._rowSpacing(ec));
+  }
+
+  /** Where rows without a time go: the first at the start of the current interval, then one per interval (default 1 h). */
+  _rowSpacing(ec) {
+    const step = parseDuration(ec.attribute_interval) || HOUR;
+    const now = Date.now();
+    const sod = startOfDay(now);
+    const start = step >= DAY ? startOfDay(now) : sod + Math.floor((now - sod) / step) * step;
+    return { start, step };
   }
 
   /** How far past now the chart reaches (ms): 0 unless show_future is set.
@@ -3003,8 +3083,11 @@ class NightGraphCard extends HTMLElement {
     // a "now" marker, only when the chart shows future values
     if (c.now_line !== false && this._futureMs(now) > 0) model.nowLine = now;
 
+    const infos = c.entities.map((ec, i) => this._entityInfo(ec, i));
+    // optional: one Y axis per unit, for entities that don't pick an axis themselves
+    const autoAxes = c.axes_by_unit && kind === 'time' ? unitAxisKeys(c.entities.map((ec, i) => (ec.axis ? null : infos[i].unit || ''))) : [];
     c.entities.forEach((ec, i) => {
-      const info = this._entityInfo(ec, i);
+      const info = infos[i];
       const s = {
         id: String(i),
         entity: ec.entity,
@@ -3016,7 +3099,7 @@ class NightGraphCard extends HTMLElement {
         rawState: info.rawState,
         hidden: !!ec.hidden || this._hiddenRuntime.has(String(i)),
         type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
-        axis: ec.axis || 'left',
+        axis: ec.axis || autoAxes[i] || 'left',
         curve: ec.curve || c.curve,
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
@@ -3415,6 +3498,45 @@ class NightGraphCardEditor extends HTMLElement {
     return [['', auto]].concat(sh.keys.map((k) => [k, `${k} (e.g. ${ex(sh.first[k])})`]));
   }
 
+  /** The unit an entity shows (as the card works it out, without statistics metadata). */
+  _unitOf(ec) {
+    if (ec.unit !== undefined) return ec.unit;
+    if (ec.attribute) return '';
+    const st = this._hass && this._hass.states[ec.entity];
+    return (st && st.attributes.unit_of_measurement) || '';
+  }
+
+  /** The Y axis each entity ends up on: its own pick, else per unit (axes_by_unit), else left. */
+  _axisKeys() {
+    const ents = this._c.entities || [];
+    const auto = this._c.axes_by_unit ? unitAxisKeys(ents.map((e) => (e.axis ? null : this._unitOf(e)))) : [];
+    return ents.map((e, i) => (e.axis ? String(e.axis) : auto[i] || 'left'));
+  }
+
+  /** Y axis choices for one entity: left, right, the extra axes in use, or a new one. */
+  _axisOpts(i) {
+    const ec = (this._c.entities || [])[i] || {};
+    const auto = this._c.axes_by_unit ? unitAxisKeys((this._c.entities || []).map((e) => (e.axis ? null : this._unitOf(e)))) : [];
+    const o = this._c.axes_by_unit ? [['', `Auto by unit (${auto[i] || this._axisKeys()[i]})`]] : [];
+    o.push(['left', 'Left'], ['right', 'Right']);
+    const extra = new Set(this._axisKeys().filter((k) => k !== 'left' && k !== 'right'));
+    Object.keys(this._c.y_axes || {}).forEach((k) => extra.add(k));
+    if (ec.axis && ec.axis !== 'left' && ec.axis !== 'right') extra.add(String(ec.axis));
+    for (const k of extra) o.push([k, `Extra axis: ${k}`]);
+    o.push(['__new', '+ New axis']);
+    return o;
+  }
+
+  /** A name for a new axis: the entity's unit when free, else "axis 2", "axis 3"… */
+  _newAxisName(i) {
+    const used = new Set(this._axisKeys().concat(Object.keys(this._c.y_axes || {}), ['left', 'right']));
+    const u = this._unitOf(this._c.entities[i] || {});
+    if (u && !used.has(u) && !u.includes('.')) return u;
+    let n = 2;
+    while (used.has(`axis ${n}`)) n++;
+    return `axis ${n}`;
+  }
+
   /** Is the brush turned on (brush: true or brush.enabled)? */
   _brushOn() {
     const b = this._c.brush;
@@ -3453,6 +3575,7 @@ class NightGraphCardEditor extends HTMLElement {
     else if (t === 'number' || t === 'range') v = el.value === '' ? undefined : +el.value;
     else v = el.value === '' ? undefined : el.value;
     if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
+    if (v === '__new' && /^entities\.\d+\.axis$/.test(p)) v = this._newAxisName(+p.split('.')[1]);
     if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
       // still default: keep config tidy
     } else {
@@ -3612,7 +3735,7 @@ class NightGraphCardEditor extends HTMLElement {
           const tk = attrTimeKey(first);
           for (const k of Object.keys(first)) {
             if (k === tk || looseNumber(first[k]) == null) continue;
-            rowOpts.push([`${a}[*].${/^[\w-]+$/.test(k) ? k : `['${k}']`}`.replace(/\.\[/, '['), `${a} → ${k} on each row${tk ? ' (over time)' : ''}`]);
+            rowOpts.push([`${a}[*].${/^[\w-]+$/.test(k) ? k : `['${k}']`}`.replace(/\.\[/, '['), `${a} → ${k} on each row${tk ? ' (over time)' : ' (one per hour from now)'}`]);
           }
         }
         if (v && rowOpts.some((o) => o[0] === v)) attrs.splice(attrs.indexOf(v), 1);
@@ -3715,7 +3838,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('name'), l: 'Name', t: 'text', ph: (st && st.attributes.friendly_name) || '' },
           { p: P('color'), l: 'Color', t: 'color', def: PALETTE[i % PALETTE.length] },
           { p: P('type'), l: 'Draw as', t: 'select', o: OPT.series_type, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
-          { p: P('axis'), l: 'Y axis', t: 'select', o: OPT.axis, if: () => ['line', 'area', 'bar'].includes(type) },
+          { p: P('axis'), l: 'Y axis', t: 'select', o: this._axisOpts(i), rr: true, if: () => ['line', 'area', 'bar'].includes(type), h: ec.axis && !['left', 'right'].includes(ec.axis) ? 'Set its range and title under "Axes & colors".' : '' },
           { p: P('attribute'), l: 'Data from attribute', t: 'attr', entity: ec.entity, rr: true, h: ec.attribute && this._stats() ? 'Attributes always use history, since long-term statistics have no attributes.' : '' },
           { p: P('attribute'), l: 'Attribute path (advanced)', t: 'text', ph: 'e.g. forecast[0].temperature', rr: true, if: () => !!ec.attribute, h: 'Reach into lists and objects with dots or [index]. [-1] is the last item.' },
           ...(() => {
@@ -3723,12 +3846,13 @@ class NightGraphCardEditor extends HTMLElement {
             const sh = this._attrShape(ec);
             const pl = sh.plan;
             const rows = pl.rowPath != null;
-            const auto = rows && sh.timeKey ? 'Auto: plot each row over time' : 'Average of the values';
+            const auto = rows ? 'Auto: plot each row over time' : 'Average of the values';
             const series = pl.mode === 'series';
             return [
-              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows && sh.timeKey ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
+              { p: P('attribute_list'), l: 'List / object handling', t: 'select', o: [['', auto], ['series', 'Plot each row over time (time series)'], ['min', 'Minimum'], ['max', 'Maximum'], ['sum', 'Sum'], ['median', 'Median'], ['first', 'First item'], ['last', 'Last item'], ['count', 'Number of items']].concat(rows ? [['mean', 'Average of the values']] : []), rr: true, if: () => sh.list || !!ec.attribute_list },
               { p: P('attribute_value_key'), l: 'Value in each row', t: 'select', o: this._keyOpts(sh, `Auto (${rows && pl.rowPath ? pl.rowPath : sh.valueKey || 'none found'})`), rr: true, if: () => sh.keys.length > 0 || !!ec.attribute_value_key },
-              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series, h: series && !sh.timeKey && sh.keys.length ? 'No time found in the rows. Pick the key that holds each row\'s time.' : '' },
+              { p: P('attribute_time_key'), l: 'Time of each row', t: 'select', o: this._keyOpts(sh, `Auto (${sh.timeKey || 'none found'})`), rr: true, if: () => series, h: series && !sh.timeKey ? 'No time found in the rows, so they are laid out from now: one row per interval below. Pick a key here if one holds the time.' : '' },
+              { p: P('attribute_interval'), l: 'Time between rows', t: 'text', ph: '1h', if: () => series && !sh.timeKey, h: 'The first row is the current hour (or interval). E.g. 15min, 1h, 1d.' },
             ];
           })(),
           { p: P('stat_type'), l: 'Statistic', t: 'select', o: [['', 'Same as chart']].concat(OPT.stat_type.slice(1)), if: () => this._stats() && type !== 'gauge' && !ec.attribute },
@@ -3764,15 +3888,24 @@ class NightGraphCardEditor extends HTMLElement {
   _tabAxes() {
     const type = this._type();
     const time = ['line', 'area', 'bar', 'sparkline'].includes(type);
-    const hasRight = (this._c.entities || []).some((e) => e.axis === 'right');
+    const keys = this._axisKeys();
+    const hasRight = keys.includes('right');
+    const extra = [...new Set(keys.filter((k) => k !== 'left' && k !== 'right'))];
+    const several = extra.length > 0;
+    const titleHelp = 'Shown above the axis when the chart has more than two axes. Default: the unit.';
     let html = '';
     if (time) {
+      html += '<div class="h">Y axes</div>';
+      html += this._fields([
+        { p: 'axes_by_unit', l: 'One Y axis per unit (automatic)', t: 'bool', rr: true, if: () => type !== 'sparkline', h: 'Entities with the same unit share an axis. You can still pick an axis per entity.' },
+      ]);
       html += '<div class="h">Left Y axis</div>';
       html += this._fields([
         { p: 'y_axis.min', l: 'Min', t: 'number' },
         { p: 'y_axis.max', l: 'Max', t: 'number' },
         { p: 'y_axis.unit', l: 'Unit on labels', t: 'text', ph: 'none' },
         { p: 'y_axis.decimals', l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+        { p: 'y_axis.label', l: 'Title', t: 'text', ph: 'unit', if: () => several, h: titleHelp },
       ]);
       if (hasRight) {
         html += '<div class="h">Right Y axis</div>';
@@ -3781,9 +3914,24 @@ class NightGraphCardEditor extends HTMLElement {
           { p: 'y_axis_right.max', l: 'Max', t: 'number' },
           { p: 'y_axis_right.unit', l: 'Unit on labels', t: 'text', ph: 'none' },
           { p: 'y_axis_right.decimals', l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+          { p: 'y_axis_right.label', l: 'Title', t: 'text', ph: 'unit', if: () => several, h: titleHelp },
         ]);
-      } else {
-        html += '<p class="hint">Tip: set an entity\'s "Y axis" to Right to get a second axis.</p>';
+      }
+      for (const k of extra) {
+        const P = (x) => `y_axes.${k}.${x}`;
+        const who = (this._c.entities || []).filter((e, i) => keys[i] === k).map((e) => e.name || e.entity).join(', ');
+        html += `<div class="h">Axis: ${esc(k)}</div>`;
+        html += this._fields([
+          { p: P('side'), l: 'Side', t: 'select', o: [['', 'Auto'], ['left', 'Left'], ['right', 'Right']], h: who ? `Used by ${who}` : '' },
+          { p: P('label'), l: 'Title', t: 'text', ph: 'unit' },
+          { p: P('min'), l: 'Min', t: 'number' },
+          { p: P('max'), l: 'Max', t: 'number' },
+          { p: P('unit'), l: 'Unit on labels', t: 'text', ph: 'none' },
+          { p: P('decimals'), l: 'Decimals', t: 'number', min: 0, max: 6, step: 1 },
+        ]);
+      }
+      if (!hasRight && !several) {
+        html += '<p class="hint">Tip: give an entity its own axis with "Y axis" under Entities, or turn on one axis per unit above.</p>';
       }
     }
     if (type === 'gauge') {

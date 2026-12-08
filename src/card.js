@@ -532,7 +532,16 @@ class NightGraphCard extends HTMLElement {
     const st = this._hass && this._hass.states[ec.entity];
     if (!st) return [];
     const pl = attrPlan(st.attributes, ec);
-    return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey);
+    return attrSeries(getAttr(st.attributes, pl.path), pl.timeKey, pl.valueKey, this._rowSpacing(ec));
+  }
+
+  /** Where rows without a time go: the first at the start of the current interval, then one per interval (default 1 h). */
+  _rowSpacing(ec) {
+    const step = parseDuration(ec.attribute_interval) || HOUR;
+    const now = Date.now();
+    const sod = startOfDay(now);
+    const start = step >= DAY ? startOfDay(now) : sod + Math.floor((now - sod) / step) * step;
+    return { start, step };
   }
 
   /** How far past now the chart reaches (ms): 0 unless show_future is set.
@@ -588,8 +597,11 @@ class NightGraphCard extends HTMLElement {
     // a "now" marker, only when the chart shows future values
     if (c.now_line !== false && this._futureMs(now) > 0) model.nowLine = now;
 
+    const infos = c.entities.map((ec, i) => this._entityInfo(ec, i));
+    // optional: one Y axis per unit, for entities that don't pick an axis themselves
+    const autoAxes = c.axes_by_unit && kind === 'time' ? unitAxisKeys(c.entities.map((ec, i) => (ec.axis ? null : infos[i].unit || ''))) : [];
     c.entities.forEach((ec, i) => {
-      const info = this._entityInfo(ec, i);
+      const info = infos[i];
       const s = {
         id: String(i),
         entity: ec.entity,
@@ -601,7 +613,7 @@ class NightGraphCard extends HTMLElement {
         rawState: info.rawState,
         hidden: !!ec.hidden || this._hiddenRuntime.has(String(i)),
         type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
-        axis: ec.axis || 'left',
+        axis: ec.axis || autoAxes[i] || 'left',
         curve: ec.curve || c.curve,
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),

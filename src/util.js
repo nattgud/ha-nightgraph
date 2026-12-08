@@ -455,7 +455,8 @@ function splitRowPath(attrs, path) {
 
 /** How an entity reads its attribute: the path to the value or list, how a list is used
  *  ('' = average, a reducer, or 'series'), and the value / time keys inside each row.
- *  "list[*].key" plots key for every row over time when the rows carry a time; set attribute_list to change that. */
+ *  "list[*].key" plots key for every row over time; set attribute_list to reduce the rows instead.
+ *  Rows without a time are laid out from now, one per attribute_interval (see attrSeries). */
 function attrPlan(attrs, ec) {
   const base = { path: ec.attribute, mode: ec.attribute_list || '', valueKey: ec.attribute_value_key, timeKey: ec.attribute_time_key, rowPath: null };
   const w = splitRowPath(attrs, ec.attribute);
@@ -464,10 +465,11 @@ function attrPlan(attrs, ec) {
   const timed = Array.isArray(rows) && rows.some((r) => attrTimeKey(parseJsonish(r), ec.attribute_time_key));
   return {
     path: w.list,
-    mode: ec.attribute_list || (timed ? 'series' : ''),
+    mode: ec.attribute_list || 'series',
     valueKey: ec.attribute_value_key || w.row || undefined,
     timeKey: ec.attribute_time_key,
     rowPath: w.row,
+    timed,
   };
 }
 
@@ -554,7 +556,7 @@ function attrNumber(raw, how, valueKey) {
 
 /** Read a list attribute as a time series: [[t, v], ...] sorted by time.
  *  Accepts lists of objects ({start, value}), lists of [time, value] pairs, and {time: value} objects. */
-function attrSeries(raw, timeKey, valueKey) {
+function attrSeries(raw, timeKey, valueKey, spacing) {
   raw = parseJsonish(raw);
   if (raw == null || typeof raw !== 'object') return [];
   let items = raw;
@@ -580,7 +582,32 @@ function attrSeries(raw, timeKey, valueKey) {
     }
     if (t != null) out.push([t, v]);
   }
+  // no row carries a time: lay the rows out from `spacing.start`, one every `spacing.step` ms
+  if (!out.length && spacing && spacing.step > 0 && Array.isArray(items)) {
+    items.forEach((it, i) => {
+      it = parseJsonish(it);
+      let v;
+      if (it != null && typeof it === 'object' && !Array.isArray(it)) {
+        const vk = attrValueKey(it, valueKey);
+        v = vk ? looseNumber(getAttr(it, vk)) : null;
+      } else {
+        v = looseNumber(it);
+      }
+      out.push([spacing.start + i * spacing.step, v]);
+    });
+  }
   return out.sort((a, b) => a[0] - b[0]);
+}
+
+/** Y axes per unit (axes_by_unit): the first unit gets the left axis, the second the right one,
+ *  every further unit an extra axis named after it. `units` holds one entry per entity, null for one with its own axis. */
+function unitAxisKeys(units) {
+  const seen = new Map();
+  return units.map((u) => {
+    if (u == null) return null;
+    if (!seen.has(u)) seen.set(u, seen.size === 0 ? 'left' : seen.size === 1 ? 'right' : (u || 'no unit'));
+    return seen.get(u);
+  });
 }
 
 function binarySearch(points, t) {

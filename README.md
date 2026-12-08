@@ -160,7 +160,9 @@ entities:
 | `animate` | `true` | Entry animations |
 | `transparent` | `false` | No card background |
 | `click_opens_more_info` | `true` | |
-| `y_axis` / `y_axis_right` | | `{min, max, unit, decimals}` |
+| `y_axis` / `y_axis_right` | | `{min, max, unit, decimals, label}` |
+| `axes_by_unit` | `false` | One Y axis per unit. The first unit gets the left axis, the second the right one, and every further unit its own axis. Entities with an `axis` of their own keep it |
+| `y_axes` | | Settings for extra axes, keyed by axis name: `{side, label, min, max, unit, decimals}`. `side` is `left` or `right` (default: the side with fewer axes) |
 | `gauge` | | `{min, max, needle, thickness, show_min_max, show_name, show_segments}` |
 | `heatmap` | | `{scheme: mono/thermal/viridis/night/ocean/fire, color_min, color_mid, color_max, colors: [...], min, max}` |
 | `donut_width` / `donut_label` | | Ring width (0–1) and center text |
@@ -175,10 +177,11 @@ entities:
 | `entity` | Entity id, or an external statistic id such as `tibber:energy_consumption` |
 | `name`, `color`, `unit`, `decimals` | Display overrides. `color` accepts any CSS color or `var(--x)` |
 | `type` | `line`, `area` or `bar`, to mix types in one chart |
-| `axis` | `left` or `right` |
+| `axis` | `left`, `right`, or any name for an extra axis, e.g. `power`. Entities with the same name share that axis. See [Several Y axes](#several-y-axes) |
 | `attribute` | Chart an attribute instead of the state, e.g. `current_temperature` on a climate entity. Paths into lists and objects work too, see [Attributes](#attributes). Attributes are always read from the history, also when the chart uses statistics |
 | `attribute_list` | How a list or object attribute becomes a value: `mean` (default), `min`, `max`, `sum`, `median`, `first`, `last`, `count`, or `series`. With `series`, the whole list is drawn as a time series. Each item needs a time and a value, for example a price list or a weather forecast. Use `show_future` to see the points after now |
 | `attribute_value_key` | Which key in each list item to use as the value, e.g. `temperature`. Detected automatically when left out (`value`, `price`, `temperature`, `state`… or the first numeric key) |
+| `attribute_interval` | Time between rows when the rows have no time of their own. The first row is the current hour (or interval), the next one is one interval later, and so on. Default `1h`; e.g. `15min`, `1d` |
 | `attribute_time_key` | Which key in each list item holds the time in `series` mode, e.g. `datetime`. Detected automatically when left out (`datetime`, `start`, `time`, `timestamp`…) |
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
 | `multiply`, `offset`, `invert` | Transform values |
@@ -201,7 +204,7 @@ Every attribute type can be charted:
 
 `attribute` takes a path to reach into nested data. A key that matches the whole path exactly always wins, so old configs read the same as before.
 
-**One value from every row.** Write `[*]` where the row number would go, e.g. `data[*].sun`. `[]` and any word that isn't a number also work, such as `data[index].sun`. When the rows carry a time, every row becomes a point in the chart. The time key is found on its own: a known name such as `datetime`, `start` or `ts`, or any key holding a date. Without a time, the rows are averaged, or reduced with `attribute_list`.
+**One value from every row.** Write `[*]` where the row number would go, e.g. `data[*].sun`. `[]` and any word that isn't a number also work, such as `data[index].sun`. When the rows carry a time, every row becomes a point in the chart. The time key is found on its own: a known name such as `datetime`, `start` or `ts`, or any key holding a date. Rows without a time are laid out forward from now: the first row is the current hour, the next is one hour later (set `attribute_interval` for another step). To reduce the rows to one value instead, set `attribute_list`, e.g. `max`.
 
 In the visual editor you don't need to type a path. The attribute list also offers "data → sun on each row" for every numeric key in a list. The row value and time key are dropdowns with an example value next to each key.
 
@@ -224,6 +227,26 @@ entities:
   - entity: sensor.nordpool
     attribute: today
     attribute_list: max            # highest price in the list
+```
+
+### Several Y axes
+
+Each entity can have an axis of its own, so values of very different sizes can share a chart. Examples are temperature, humidity, power and CO₂. With more than two axes, each axis gets a title, and its labels take the color of its line, so you can see which axis belongs to which line.
+
+The easiest way is `axes_by_unit: true`: entities with the same unit share an axis automatically. To choose yourself, give an entity `axis: <name>`. In the visual editor, pick "+ New axis" under "Y axis". Then set the side, range and title of each axis under "Axes & colors".
+
+```yaml
+type: custom:nightgraph-card
+entities:
+  - sensor.temperature                       # left axis
+  - entity: sensor.humidity
+    axis: right
+  - entity: sensor.power
+    axis: power                              # an extra axis
+  - entity: sensor.co2
+    axis: co2
+y_axes:
+  power: { side: left, label: Power, min: 0 }
 ```
 
 ### Theming

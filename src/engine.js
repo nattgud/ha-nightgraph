@@ -7,6 +7,13 @@
  *   locale, opt (normalized card config), series[], start, end, ...
  * ------------------------------------------------------------------------- */
 
+/** Which Y axis a series uses: 'left' (default), 'right', or the name of an extra axis. */
+function axisKeyOf(s) {
+  const a = s && s.axis;
+  if (a == null || a === '' || a === 'left') return 'left';
+  return a === 'right' ? 'right' : String(a);
+}
+
 class NGChart {
   constructor(canvas) {
     this.canvas = canvas;
@@ -380,13 +387,21 @@ class NGChart {
 
     /* --- y domains --- */
     const axes = {
-      left: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis || {} },
-      right: { min: Infinity, max: -Infinity, used: false, cfg: o.y_axis_right || {} },
+      left: { key: 'left', min: Infinity, max: -Infinity, used: false, cfg: o.y_axis || {}, side: 'left' },
+      right: { key: 'right', min: Infinity, max: -Infinity, used: false, cfg: o.y_axis_right || {}, side: 'right' },
     };
-    const stackAcc = { left: new Map(), right: new Map() };
+    // extra, named axes ("axis: power"), in the order their series appear
+    for (const s of m.series) {
+      const k = axisKeyOf(s);
+      if (axes[k]) continue;
+      const cfg = (o.y_axes && typeof o.y_axes === 'object' && o.y_axes[k]) || {};
+      axes[k] = { key: k, min: Infinity, max: -Infinity, used: false, cfg, named: true, side: cfg.side === 'left' || cfg.side === 'right' ? cfg.side : null };
+    }
+    const stackAcc = {};
     for (const s of vis) {
-      const ax = axes[s.axis === 'right' ? 'right' : 'left'];
+      const ax = axes[axisKeyOf(s)];
       ax.used = true;
+      (ax.series = ax.series || []).push(s);
       const pts = s.points;
       const iStart = Math.max(0, binarySearch(pts, x0));
       for (let i = iStart; i < pts.length; i++) {
@@ -395,7 +410,7 @@ class NGChart {
         const v = pt[1];
         if (v == null) continue;
         if (s.type === 'bar' && stacked) {
-          const acc = stackAcc[s.axis === 'right' ? 'right' : 'left'];
+          const acc = stackAcc[ax.key] || (stackAcc[ax.key] = new Map());
           const cur = acc.get(pt[0]) || [0, 0];
           if (v >= 0) cur[0] += v; else cur[1] += v;
           acc.set(pt[0], cur);
@@ -427,9 +442,21 @@ class NGChart {
     const bottom = showX ? 22 : spark ? 2 : 6;
     const plotH = Math.max(10, H - top - bottom);
     const tickCount = Math.max(2, Math.floor(plotH / 42));
-    for (const k of ['left', 'right']) {
+    const named = Object.values(axes).filter((a) => a.named && a.used);
+    // named axes without a side go to the side with fewer axes (right on a tie)
+    for (const a of named) {
+      if (a.side) continue;
+      const n = (sd) => Object.values(axes).filter((b) => b.used && b.side === sd).length;
+      a.side = n('left') < n('right') ? 'left' : 'right';
+    }
+    // with several axes, each one gets a title (its label or unit) in its series' color
+    const multi = named.length > 0 && !spark;
+    for (const k of Object.keys(axes)) {
       const ax = axes[k];
       if (!ax.used) continue;
+      const own = ax.series || [];
+      ax.color = own.length && own.every((x) => x.color === own[0].color) ? own[0].color : null;
+      ax.title = multi ? String(ax.cfg.label != null ? ax.cfg.label : ax.cfg.unit || (own[0] && own[0].unit) || (ax.named ? k : '')) : '';
       let mn = ax.min;
       let mx = ax.max;
       if (!isFinite(mn)) { mn = 0; mx = 1; }
@@ -448,22 +475,37 @@ class NGChart {
       const unit = ax.cfg.unit ? ' ' + ax.cfg.unit : '';
       ax.labels = ax.ticks.map((v) => fmtTick(v, ax.step, m.locale, ax.cfg.decimals) + unit);
       ax.width = showY ? Math.ceil(Math.max(0, ...ax.labels.map((l) => ctx.measureText(l).width))) + 10 : 0;
+      if (showY && ax.title) {
+        ctx.font = this._font(10, 600);
+        ax.width = Math.max(ax.width, Math.ceil(ctx.measureText(ax.title).width) + 6);
+      }
     }
+    // stack the axes on each side, the main left / right axis innermost
+    const sideAxes = (sd) => [axes[sd]].concat(named.filter((a) => a.side === sd)).filter((a) => a.used && a.side === sd);
+    const leftAxes = sideAxes('left');
+    const rightAxes = sideAxes('right');
+    const sideW = (list) => list.reduce((acc, a) => acc + a.width + 4, 0);
     const plot = {
-      l: axes.left.used && showY ? axes.left.width + 4 : spark ? 0 : 6,
-      r: W - (axes.right.used && showY ? axes.right.width + 4 : spark ? 0 : 6),
-      t: top,
+      l: leftAxes.length && showY ? sideW(leftAxes) : spark ? 0 : 6,
+      r: W - (rightAxes.length && showY ? sideW(rightAxes) : spark ? 0 : 6),
+      t: top + (multi && showY ? 12 : 0),
       b: top + plotH,
     };
+    {
+      let off = 0;
+      for (const a of leftAxes) { a.x = plot.l - off - 6; off += a.width + 4; }
+      off = 0;
+      for (const a of rightAxes) { a.x = plot.r + off + 6; off += a.width + 4; }
+    }
     plot.w = Math.max(1, plot.r - plot.l);
     plot.h = plot.b - plot.t;
     const X = (t) => plot.l + ((t - x0) / (x1 - x0)) * plot.w;
     const tAt = (x) => x0 + ((x - plot.l) / plot.w) * (x1 - x0);
     const Y = (ax, v) => plot.b - ((v - ax.min) / (ax.max - ax.min)) * plot.h;
-    const axOf = (s) => axes[s.axis === 'right' ? 'right' : 'left'];
+    const axOf = (s) => axes[axisKeyOf(s)];
 
     /* --- grid --- */
-    const gridAx = axes.left.used ? axes.left : axes.right;
+    const gridAx = axes.left.used ? axes.left : axes.right.used ? axes.right : named[0] || axes.left;
     const tt = timeTicks(x0, x1, Math.max(2, Math.floor(plot.w / 56)));
     if (show.grid && !spark) {
       ctx.strokeStyle = T.grid;
@@ -782,22 +824,24 @@ class NGChart {
     ctx.fillStyle = T.sub;
     if (showY) {
       ctx.textBaseline = 'middle';
-      if (axes.left.used) {
-        ctx.textAlign = 'right';
-        axes.left.ticks.forEach((v, i) => {
-          const y = Y(axes.left, v);
+      for (const ax of leftAxes.concat(rightAxes)) {
+        ctx.font = this._font(fontPx);
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = ax.side === 'left' ? 'right' : 'left';
+        ctx.fillStyle = multi && ax.color ? ax.color : T.sub;
+        ax.ticks.forEach((v, i) => {
+          const y = Y(ax, v);
           if (y < 4 || y > H - 4) return;
-          ctx.fillText(axes.left.labels[i], plot.l - 6, y);
+          ctx.fillText(ax.labels[i], ax.x, y);
         });
+        if (ax.title) {
+          ctx.font = this._font(10, 600);
+          ctx.textBaseline = 'top';
+          ctx.fillText(ax.title, ax.x, 1);
+        }
       }
-      if (axes.right.used) {
-        ctx.textAlign = 'left';
-        axes.right.ticks.forEach((v, i) => {
-          const y = Y(axes.right, v);
-          if (y < 4 || y > H - 4) return;
-          ctx.fillText(axes.right.labels[i], plot.r + 6, y);
-        });
-      }
+      ctx.font = this._font(fontPx);
+      ctx.fillStyle = T.sub;
     }
     if (showX) {
       ctx.textBaseline = 'top';
@@ -963,7 +1007,7 @@ class NGChart {
     // y domain per axis over the full range
     const dom = {};
     for (const s of series) {
-      const k = s.axis === 'right' ? 'right' : 'left';
+      const k = axisKeyOf(s);
       const d = dom[k] || (dom[k] = { min: Infinity, max: -Infinity });
       for (const p of s.points) {
         const v = p[1];
@@ -985,14 +1029,14 @@ class NGChart {
     }
     const BX = (t) => b.l + ((t - s0) / (s1 - s0)) * b.w;
     const BY = (s, v) => {
-      const d = dom[s.axis === 'right' ? 'right' : 'left'];
+      const d = dom[axisKeyOf(s)];
       return b.b - 3 - ((v - d.min) / (d.max - d.min)) * (b.h - 6);
     };
 
     for (const s of series) {
       if (s.type === 'bar') {
         ctx.fillStyle = rgba(s.color, 0.6);
-        const y0 = BY(s, clamp(0, dom[s.axis === 'right' ? 'right' : 'left'].min, Infinity));
+        const y0 = BY(s, clamp(0, dom[axisKeyOf(s)].min, Infinity));
         for (const p of s.points) {
           if (p[1] == null) continue;
           const xa = BX(p[0]);
