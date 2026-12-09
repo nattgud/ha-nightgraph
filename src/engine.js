@@ -131,7 +131,7 @@ class NGChart {
     if (!(full > 0)) return;
     let w = b - a;
     if (w >= full * 0.999) { this.resetZoom(); return; }
-    const minW = Math.min(full, Math.max(60e3, full / 5000));
+    const minW = Math.min(full, Math.max(1000, full / 1e7));
     if (w < minW) {
       const c = (a + b) / 2;
       a = c - minW / 2;
@@ -909,7 +909,8 @@ class NGChart {
     const items = [];
     let hx = this.pointer.x;
     let headerT = hoverT;
-    let headerUnit = 'time';
+    // zoomed in to a few minutes: show seconds too
+    let headerUnit = x1 - x0 <= 15 * MIN ? 'sec' : 'time';
     if (hoverBucket) {
       hx = (X(hoverBucket[0]) + X(hoverBucket[1])) / 2;
       headerT = hoverBucket[0];
@@ -1129,7 +1130,7 @@ class NGChart {
     if (Math.abs(p.x - bd.x0) > 3) bd.moved = true;
     if (!bd.moved) return;
     const m = this.model;
-    const minW = Math.min(m.end - m.start, Math.max(60e3, (m.end - m.start) / 5000));
+    const minW = Math.min(m.end - m.start, Math.max(1000, (m.end - m.start) / 1e7));
     const t = this._brushT(p.x);
     if (bd.mode === 'move') {
       const shift = ((p.x - bd.x0) / b.w) * (m.end - m.start);
@@ -1248,19 +1249,37 @@ class NGChart {
   _tooltip(ctx, x, y, title, rows) {
     const T = this.model.theme;
     ctx.save();
-    ctx.font = this._font(11);
-    let w = ctx.measureText(title).width;
-    ctx.font = this._font(12);
-    for (const r of rows) {
-      ctx.font = this._font(12, r.bold ? 700 : 400);
-      const lw = r.label ? ctx.measureText(r.label).width : 0;
-      ctx.font = this._font(12, 700);
-      const vw = ctx.measureText(r.value).width;
-      w = Math.max(w, (r.color ? 16 : 0) + lw + 16 + vw);
+    // fit every row inside the chart: first in more columns, then a little smaller
+    const availH = Math.max(40, this.h - 8);
+    const availW = Math.max(80, this.w - 8);
+    let L = null;
+    for (const k of [1, 0.9, 0.8, 0.7, 0.6]) {
+      ctx.font = this._font(11 * k);
+      const tw = ctx.measureText(title).width;
+      let rw = 0;
+      for (const r of rows) {
+        ctx.font = this._font(12 * k, r.bold ? 700 : 400);
+        const lw = r.label ? ctx.measureText(r.label).width : 0;
+        ctx.font = this._font(12 * k, 700);
+        const vw = ctx.measureText(r.value).width;
+        rw = Math.max(rw, (r.color ? 16 * k : 0) + lw + 16 * k + vw);
+      }
+      const lh = 19 * k;
+      const head = 28 * k;
+      const colGap = 18 * k;
+      for (let cols = 1; cols <= Math.max(1, rows.length); cols++) {
+        const per = Math.ceil(rows.length / cols);
+        const h = head + per * lh;
+        const w = Math.max(tw, cols * rw + (cols - 1) * colGap) + 20 * k;
+        L = { k, lh, head, cols, per, rw, colGap, w, h };
+        if (w > availW) break; // wider won't help
+        if (h <= availH) break;
+      }
+      if (L.h <= availH && L.w <= availW) break;
     }
-    w += 20;
-    const lh = 19;
-    const h = 28 + rows.length * lh;
+    const { k, lh, cols, per, rw, colGap } = L;
+    const w = Math.min(L.w, availW);
+    const h = Math.min(L.h, availH);
     let bx = x + 14;
     if (bx + w > this.w - 4) bx = x - 14 - w;
     bx = clamp(bx, 4, Math.max(4, this.w - w - 4));
@@ -1277,24 +1296,26 @@ class NGChart {
     ctx.stroke();
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.font = this._font(11);
+    ctx.font = this._font(11 * k);
     ctx.fillStyle = T.sub;
-    ctx.fillText(title, bx + 10, by + 14);
+    ctx.fillText(title, bx + 10 * k, by + 14 * k);
     rows.forEach((r, i) => {
-      const ry = by + 14 + lh * (i + 1);
-      let tx = bx + 10;
+      const col = Math.floor(i / per);
+      const cx = bx + 10 * k + col * (rw + colGap);
+      const ry = by + 14 * k + lh * ((i % per) + 1);
+      let tx = cx;
       if (r.color) {
         ctx.fillStyle = r.color;
-        roundRect(ctx, tx, ry - 5, 10, 10, 3);
+        roundRect(ctx, tx, ry - 5 * k, 10 * k, 10 * k, 3 * k);
         ctx.fill();
-        tx += 16;
+        tx += 16 * k;
       }
-      ctx.font = this._font(12, r.bold ? 700 : 400);
+      ctx.font = this._font(12 * k, r.bold ? 700 : 400);
       ctx.fillStyle = T.text;
       if (r.label) ctx.fillText(r.label, tx, ry);
-      ctx.font = this._font(12, 700);
+      ctx.font = this._font(12 * k, 700);
       ctx.textAlign = 'right';
-      ctx.fillText(r.value, bx + w - 10, ry);
+      ctx.fillText(r.value, cols === 1 ? bx + w - 10 * k : cx + rw, ry);
       ctx.textAlign = 'left';
     });
     ctx.restore();
@@ -1525,7 +1546,11 @@ class NGChart {
     if (!hm || !hm.days.length) return;
     const nDays = hm.days.length;
     const rowsN = hm.rows;
-    const left = 30;
+    // room for the hour labels ("00", or "12 AM" on a 12-hour clock)
+    ctx.font = this._font(10);
+    let lw = 0;
+    for (let r = 0; r < rowsN; r += 1) lw = Math.max(lw, ctx.measureText(hm.rowLabel(r)).width);
+    const left = Math.max(30, Math.ceil(lw) + 10);
     const bottom = 20;
     const top = 4;
     const plot = { l: left, t: top, r: W - 4, b: H - bottom };

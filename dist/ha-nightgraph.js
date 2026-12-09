@@ -1,7 +1,7 @@
-/*! NightGraph v1.8.7 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.8.8 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.8.7';
+const NG_VERSION = '1.8.8';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -224,7 +224,10 @@ function numberFormat(locale, opts) {
   const key = locale + JSON.stringify(opts);
   let f = _nf.get(key);
   if (!f) {
-    try { f = new Intl.NumberFormat(locale, opts); } catch (e) { f = new Intl.NumberFormat('en', opts); }
+    // Home Assistant's number format (if chosen) instead of the language's
+    const loc = NG_LOC.num ? (NG_LOC.num.length ? NG_LOC.num : undefined) : locale;
+    const o = NG_LOC.grouping === false ? { ...opts, useGrouping: false } : opts;
+    try { f = new Intl.NumberFormat(loc, o); } catch (e) { f = new Intl.NumberFormat('en', o); }
     _nf.set(key, f);
   }
   return f;
@@ -288,35 +291,107 @@ function niceTicks(min, max, count, fixedMin, fixedMax) {
 
 /* ------------------------------- time ---------------------------------- */
 
+/* Home Assistant's own localization (profile settings): language, time format (12/24 h), number format,
+ * first day of the week and time zone (browser or server). Set from hass by every card; with no
+ * hass.locale everything follows the language and the browser's time zone, Monday first, as before. */
+const NG_LOC = { key: '', hc: null, num: null, grouping: undefined, firstDay: 1, tz: null };
+
+function setLocale(hass) {
+  const l = (hass && hass.locale) || {};
+  const lang = l.language || (hass && hass.language) || undefined;
+  const tz = l.time_zone === 'server' && hass.config && hass.config.time_zone ? hass.config.time_zone : null;
+  const key = JSON.stringify([lang, l.time_format, l.number_format, l.first_weekday, tz]);
+  if (key === NG_LOC.key) return;
+  NG_LOC.key = key;
+  _df.clear(); _nf.clear(); _tzOff.clear();
+  // 12 or 24 hours: '12' / '24' as chosen, 'system' as the browser's own locale, 'language' (default) as the language
+  const tf = String(l.time_format || 'language');
+  NG_LOC.hc = tf === '12' ? 'h12' : tf === '24' ? 'h23'
+    : tf === 'system' ? (/h1[12]/.test(new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hourCycle || '') ? 'h12' : 'h23')
+      : null;
+  // numbers, as Home Assistant maps them
+  const nf = String(l.number_format || 'language');
+  NG_LOC.num = { system: [], comma_decimal: ['en-US', 'en'], decimal_comma: ['de', 'es', 'it'], space_comma: ['fr', 'sv', 'cs'], none: ['en-US'] }[nf] || null;
+  NG_LOC.grouping = nf === 'none' ? false : undefined;
+  // first day of the week: 1 = Monday … 7 = Sunday
+  const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  const fw = String(l.first_weekday || 'language');
+  let first = days.indexOf(fw) + 1;
+  if (!first && l.first_weekday) {
+    try {
+      const loc = new Intl.Locale(lang || navigator.language);
+      const wi = loc.getWeekInfo ? loc.getWeekInfo() : loc.weekInfo;
+      first = (wi && wi.firstDay) || 1;
+    } catch (e) { first = 1; }
+  }
+  NG_LOC.firstDay = first || 1;
+  // a time zone name the browser doesn't know: stay with the browser's own
+  try { if (tz) new Intl.DateTimeFormat('en', { timeZone: tz }); NG_LOC.tz = tz; } catch (e) { NG_LOC.tz = null; }
+}
+
 const _df = new Map();
 function dateFormat(locale, opts) {
   const key = locale + JSON.stringify(opts);
   let f = _df.get(key);
   if (!f) {
-    try { f = new Intl.DateTimeFormat(locale, opts); } catch (e) { f = new Intl.DateTimeFormat('en', opts); }
+    let o = { ...opts };
+    if (NG_LOC.tz) o.timeZone = NG_LOC.tz;
+    if (o.hour && NG_LOC.hc) o.hourCycle = NG_LOC.hc;
+    const make = (oo) => { try { return new Intl.DateTimeFormat(locale, oo); } catch (e) { return new Intl.DateTimeFormat('en', oo); } };
+    f = make(o);
+    // 12-hour clocks: "2:00 PM", not "02:00 PM"
+    if (o.hour === '2-digit' && /h1[12]/.test(f.resolvedOptions().hourCycle || '')) f = make({ ...o, hour: 'numeric' });
     _df.set(key, f);
   }
   return f;
 }
 
-function startOfDay(t) { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
-function startOfWeek(t) {
-  const d = new Date(startOfDay(t));
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  return d.getTime();
+/* Calendar math in the chosen time zone: "wall" time is a number whose UTC fields are the clock on the wall. */
+const _tzOff = new Map();
+let _tzFmt = null;
+function tzOffset(t) {
+  if (!NG_LOC.tz) return -new Date(t).getTimezoneOffset() * MIN;
+  const k = Math.floor(t / (15 * MIN));
+  let o = _tzOff.get(k);
+  if (o === undefined) {
+    const p = {};
+    if (!_tzFmt || _tzFmt.resolvedOptions().timeZone !== NG_LOC.tz) {
+      _tzFmt = new Intl.DateTimeFormat('en-US', { timeZone: NG_LOC.tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' });
+    }
+    for (const x of _tzFmt.formatToParts(new Date(k * 15 * MIN))) p[x.type] = x.value;
+    o = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - k * 15 * MIN;
+    if (_tzOff.size > 5000) _tzOff.clear();
+    _tzOff.set(k, o);
+  }
+  return o;
 }
-function startOfMonth(t) { const d = new Date(startOfDay(t)); d.setDate(1); return d.getTime(); }
-function startOfYear(t) { const d = new Date(startOfMonth(t)); d.setMonth(0); return d.getTime(); }
+function toWall(t) { return t + tzOffset(t); }
+function fromWall(w) { let t = w - tzOffset(w); t = w - tzOffset(t); return t; }
+/** Clock fields of a time, in the chosen time zone: { y, mo (0–11), d, h, mi, s, wd (0 = Sunday) } */
+function wallParts(t) {
+  const d = new Date(toWall(t));
+  return { y: d.getUTCFullYear(), mo: d.getUTCMonth(), d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds(), wd: d.getUTCDay() };
+}
+function wallTime(y, mo, d, h = 0, mi = 0, s = 0) { return fromWall(Date.UTC(y, mo, d, h, mi, s)); }
+
+function startOfDay(t) { const p = wallParts(t); return wallTime(p.y, p.mo, p.d); }
+function startOfWeek(t) {
+  const p = wallParts(t);
+  return wallTime(p.y, p.mo, p.d - ((p.wd - (NG_LOC.firstDay % 7) + 7) % 7));
+}
+function startOfMonth(t) { const p = wallParts(t); return wallTime(p.y, p.mo, 1); }
+function startOfYear(t) { return wallTime(wallParts(t).y, 0, 1); }
 function addUnit(t, unit, n = 1) {
-  const d = new Date(t);
+  const p = wallParts(t);
+  const ms = toWall(t) % 1000;
   switch (unit) {
     case '5minute': return t + 5 * MIN * n;
     case '15minute': return t + 15 * MIN * n;
-    case 'hour': d.setHours(d.getHours() + n); return d.getTime();
-    case 'day': d.setDate(d.getDate() + n); return d.getTime();
-    case 'week': d.setDate(d.getDate() + 7 * n); return d.getTime();
-    case 'month': d.setMonth(d.getMonth() + n); return d.getTime();
-    case 'year': d.setFullYear(d.getFullYear() + n); return d.getTime();
+    case 'hour': return t + n * HOUR;
+    case 'day': return wallTime(p.y, p.mo, p.d + n, p.h, p.mi, p.s) + ms;
+    case 'week': return wallTime(p.y, p.mo, p.d + 7 * n, p.h, p.mi, p.s) + ms;
+    case 'month': return wallTime(p.y, p.mo + n, p.d, p.h, p.mi, p.s) + ms;
+    case 'year': return wallTime(p.y + n, p.mo, p.d, p.h, p.mi, p.s) + ms;
     default: return t + n * HOUR;
   }
 }
@@ -324,7 +399,7 @@ function floorUnit(t, unit) {
   switch (unit) {
     case '5minute': return Math.floor(t / (5 * MIN)) * 5 * MIN;
     case '15minute': return Math.floor(t / (15 * MIN)) * 15 * MIN;
-    case 'hour': { const d = new Date(t); d.setMinutes(0, 0, 0); return d.getTime(); }
+    case 'hour': return fromWall(Math.floor(toWall(t) / HOUR) * HOUR);
     case 'day': return startOfDay(t);
     case 'week': return startOfWeek(t);
     case 'month': return startOfMonth(t);
@@ -345,8 +420,8 @@ function timeTicks(start, end, maxTicks, opts) {
     return timeTicksFrom(start, end, [fixed, 'ms']);
   }
   const steps = [
-    // seconds and 2 min only when asked for more labels, so the default stays as before
-    ...(opts && opts.fine ? [[5000, 'ms'], [10000, 'ms'], [15000, 'ms'], [30000, 'ms']] : []),
+    // seconds: only reached when zoomed in to a few minutes or less
+    [1000, 'ms'], [2000, 'ms'], [5000, 'ms'], [10000, 'ms'], [15000, 'ms'], [30000, 'ms'],
     [MIN, 'ms'], ...(opts && opts.fine ? [[2 * MIN, 'ms']] : []), [5 * MIN, 'ms'], [10 * MIN, 'ms'], [15 * MIN, 'ms'], [30 * MIN, 'ms'],
     [HOUR, 'ms'], [2 * HOUR, 'ms'], [3 * HOUR, 'ms'], [6 * HOUR, 'ms'], [12 * HOUR, 'ms'],
     [1, 'day'], [2, 'day'], [7, 'week'], [1, 'month'], [3, 'month'], [6, 'month'], [1, 'year'],
@@ -364,7 +439,7 @@ function timeTicksFrom(start, end, pick) {
   const ticks = [];
   const [n, kind] = pick;
   if (kind === 'ms') {
-    const off = -new Date(start).getTimezoneOffset() * MIN;
+    const off = tzOffset(start);
     for (let t = Math.ceil((start + off) / n) * n - off; t <= end && ticks.length < 500; t += n) ticks.push(t);
     return { ticks, unit: n >= DAY ? 'day' : n % MIN ? 'sec' : 'time' };
   }
@@ -373,7 +448,7 @@ function timeTicksFrom(start, end, pick) {
   if (kind === 'week') { t = startOfWeek(start); if (t < start) t = addUnit(t, 'week'); }
   if (kind === 'month') {
     t = startOfMonth(start);
-    while (t < start || new Date(t).getMonth() % n) t = addUnit(t, 'month');
+    while (t < start || wallParts(t).mo % n) t = addUnit(t, 'month');
   }
   if (kind === 'year') { t = startOfYear(start); if (t < start) t = addUnit(t, 'year'); }
   for (; t <= end && ticks.length < 500; t = addUnit(t, kind === 'week' ? 'week' : kind, kind === 'week' ? 1 : n)) ticks.push(t);
@@ -382,24 +457,26 @@ function timeTicksFrom(start, end, pick) {
 
 function fmtTimeTick(t, unit, locale) {
   const d = new Date(t);
+  const w = wallParts(t);
   if (unit === 'sec') return dateFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(d);
   if (unit === 'time') {
-    if (d.getHours() === 0 && d.getMinutes() === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
+    if (w.h === 0 && w.mi === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
     return dateFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(d);
   }
   if (unit === 'day') return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
   if (unit === 'month') {
-    return d.getMonth() === 0
+    return w.mo === 0
       ? dateFormat(locale, { month: 'short', year: 'numeric' }).format(d)
       : dateFormat(locale, { month: 'short' }).format(d);
   }
-  return String(d.getFullYear());
+  return String(w.y);
 }
 
 function fmtDateTime(t, locale, unit) {
   const d = new Date(t);
   if (unit === 'month') return dateFormat(locale, { month: 'long', year: 'numeric' }).format(d);
-  if (unit === 'year') return String(d.getFullYear());
+  if (unit === 'year') return String(wallParts(t).y);
+  if (unit === 'sec') return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(d);
   if (unit === 'day' || unit === 'week') return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(d);
   return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
 }
@@ -574,6 +651,11 @@ function attrTime(v) {
   // "2026-12-08 6:00" / "2026-12-08T6:00": a space or a one-digit hour trips up some browsers
   s = s.replace(/^(\d{4}-\d{2}-\d{2})[T ](\d)(?=:)/, '$1T0$2').replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:)/, '$1T$2');
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) s += 'T00:00'; // a plain date is local midnight, not UTC
+  // a time without a zone is on the wall clock of the chosen time zone (the server's, if Home Assistant uses it)
+  if (NG_LOC.tz && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) {
+    const w = Date.parse(s + 'Z');
+    return isFinite(w) ? fromWall(w) : null;
+  }
   const t = Date.parse(s);
   return isFinite(t) ? t : null;
 }
@@ -754,9 +836,9 @@ function partsTime(parts) {
   let d0 = date != null ? attrTime(date) : Date.now();
   if (d0 == null) return null;
   if (y != null || mo != null || day != null) {
-    const d = new Date(d0);
-    const yr = y == null ? d.getFullYear() : +y < 100 ? 2000 + +y : +y;
-    d0 = new Date(yr, mo == null ? d.getMonth() : +mo - 1, day == null ? d.getDate() : +day).getTime();
+    const d = wallParts(d0);
+    const yr = y == null ? d.y : +y < 100 ? 2000 + +y : +y;
+    d0 = wallTime(yr, mo == null ? d.mo : +mo - 1, day == null ? d.d : +day);
   }
   h = +h || 0;
   if (ap != null) {
@@ -764,7 +846,7 @@ function partsTime(parts) {
     if (pm && h < 12) h += 12;
     if (!pm && h >= 12 && h < 13) h -= 12;
   }
-  return startOfDay(d0) + h * HOUR + (+m || 0) * MIN + (+s || 0) * 1000;
+  return fromWall(toWall(startOfDay(d0)) + h * HOUR + (+m || 0) * MIN + (+s || 0) * 1000);
 }
 
 /** A row pattern as a RegExp. "t{h}" style: {name} captures a part, everything else is literal, the whole text must match.
@@ -1180,7 +1262,7 @@ class NGChart {
     if (!(full > 0)) return;
     let w = b - a;
     if (w >= full * 0.999) { this.resetZoom(); return; }
-    const minW = Math.min(full, Math.max(60e3, full / 5000));
+    const minW = Math.min(full, Math.max(1000, full / 1e7));
     if (w < minW) {
       const c = (a + b) / 2;
       a = c - minW / 2;
@@ -1958,7 +2040,8 @@ class NGChart {
     const items = [];
     let hx = this.pointer.x;
     let headerT = hoverT;
-    let headerUnit = 'time';
+    // zoomed in to a few minutes: show seconds too
+    let headerUnit = x1 - x0 <= 15 * MIN ? 'sec' : 'time';
     if (hoverBucket) {
       hx = (X(hoverBucket[0]) + X(hoverBucket[1])) / 2;
       headerT = hoverBucket[0];
@@ -2178,7 +2261,7 @@ class NGChart {
     if (Math.abs(p.x - bd.x0) > 3) bd.moved = true;
     if (!bd.moved) return;
     const m = this.model;
-    const minW = Math.min(m.end - m.start, Math.max(60e3, (m.end - m.start) / 5000));
+    const minW = Math.min(m.end - m.start, Math.max(1000, (m.end - m.start) / 1e7));
     const t = this._brushT(p.x);
     if (bd.mode === 'move') {
       const shift = ((p.x - bd.x0) / b.w) * (m.end - m.start);
@@ -2297,19 +2380,37 @@ class NGChart {
   _tooltip(ctx, x, y, title, rows) {
     const T = this.model.theme;
     ctx.save();
-    ctx.font = this._font(11);
-    let w = ctx.measureText(title).width;
-    ctx.font = this._font(12);
-    for (const r of rows) {
-      ctx.font = this._font(12, r.bold ? 700 : 400);
-      const lw = r.label ? ctx.measureText(r.label).width : 0;
-      ctx.font = this._font(12, 700);
-      const vw = ctx.measureText(r.value).width;
-      w = Math.max(w, (r.color ? 16 : 0) + lw + 16 + vw);
+    // fit every row inside the chart: first in more columns, then a little smaller
+    const availH = Math.max(40, this.h - 8);
+    const availW = Math.max(80, this.w - 8);
+    let L = null;
+    for (const k of [1, 0.9, 0.8, 0.7, 0.6]) {
+      ctx.font = this._font(11 * k);
+      const tw = ctx.measureText(title).width;
+      let rw = 0;
+      for (const r of rows) {
+        ctx.font = this._font(12 * k, r.bold ? 700 : 400);
+        const lw = r.label ? ctx.measureText(r.label).width : 0;
+        ctx.font = this._font(12 * k, 700);
+        const vw = ctx.measureText(r.value).width;
+        rw = Math.max(rw, (r.color ? 16 * k : 0) + lw + 16 * k + vw);
+      }
+      const lh = 19 * k;
+      const head = 28 * k;
+      const colGap = 18 * k;
+      for (let cols = 1; cols <= Math.max(1, rows.length); cols++) {
+        const per = Math.ceil(rows.length / cols);
+        const h = head + per * lh;
+        const w = Math.max(tw, cols * rw + (cols - 1) * colGap) + 20 * k;
+        L = { k, lh, head, cols, per, rw, colGap, w, h };
+        if (w > availW) break; // wider won't help
+        if (h <= availH) break;
+      }
+      if (L.h <= availH && L.w <= availW) break;
     }
-    w += 20;
-    const lh = 19;
-    const h = 28 + rows.length * lh;
+    const { k, lh, cols, per, rw, colGap } = L;
+    const w = Math.min(L.w, availW);
+    const h = Math.min(L.h, availH);
     let bx = x + 14;
     if (bx + w > this.w - 4) bx = x - 14 - w;
     bx = clamp(bx, 4, Math.max(4, this.w - w - 4));
@@ -2326,24 +2427,26 @@ class NGChart {
     ctx.stroke();
     ctx.textBaseline = 'middle';
     ctx.textAlign = 'left';
-    ctx.font = this._font(11);
+    ctx.font = this._font(11 * k);
     ctx.fillStyle = T.sub;
-    ctx.fillText(title, bx + 10, by + 14);
+    ctx.fillText(title, bx + 10 * k, by + 14 * k);
     rows.forEach((r, i) => {
-      const ry = by + 14 + lh * (i + 1);
-      let tx = bx + 10;
+      const col = Math.floor(i / per);
+      const cx = bx + 10 * k + col * (rw + colGap);
+      const ry = by + 14 * k + lh * ((i % per) + 1);
+      let tx = cx;
       if (r.color) {
         ctx.fillStyle = r.color;
-        roundRect(ctx, tx, ry - 5, 10, 10, 3);
+        roundRect(ctx, tx, ry - 5 * k, 10 * k, 10 * k, 3 * k);
         ctx.fill();
-        tx += 16;
+        tx += 16 * k;
       }
-      ctx.font = this._font(12, r.bold ? 700 : 400);
+      ctx.font = this._font(12 * k, r.bold ? 700 : 400);
       ctx.fillStyle = T.text;
       if (r.label) ctx.fillText(r.label, tx, ry);
-      ctx.font = this._font(12, 700);
+      ctx.font = this._font(12 * k, 700);
       ctx.textAlign = 'right';
-      ctx.fillText(r.value, bx + w - 10, ry);
+      ctx.fillText(r.value, cols === 1 ? bx + w - 10 * k : cx + rw, ry);
       ctx.textAlign = 'left';
     });
     ctx.restore();
@@ -2574,7 +2677,11 @@ class NGChart {
     if (!hm || !hm.days.length) return;
     const nDays = hm.days.length;
     const rowsN = hm.rows;
-    const left = 30;
+    // room for the hour labels ("00", or "12 AM" on a 12-hour clock)
+    ctx.font = this._font(10);
+    let lw = 0;
+    for (let r = 0; r < rowsN; r += 1) lw = Math.max(lw, ctx.measureText(hm.rowLabel(r)).width);
+    const left = Math.max(30, Math.ceil(lw) + 10);
     const bottom = 20;
     const top = 4;
     const plot = { l: left, t: top, r: W - 4, b: H - bottom };
@@ -2994,6 +3101,10 @@ ha-card.transparent { background: none; box-shadow: none; border: none; }
 .state .v { font-size: var(--ng-fs-value, 24px); font-weight: 500; color: var(--primary-text-color); line-height: 1.2; white-space: nowrap; }
 .state .u { font-size: var(--ng-fs-unit, 14px); color: var(--secondary-text-color); margin-left: 2px; font-weight: 400; }
 .state .n { font-size: var(--ng-fs-name, 12px); color: var(--secondary-text-color); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.states .n[data-idx] { cursor: pointer; }
+.state.off .n { opacity: .45; text-decoration: line-through; }
+.state.off .v { opacity: .45; }
+.state.mini { align-self: flex-end; cursor: default; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .chart { position: relative; flex: 1 1 auto; min-height: var(--ng-height, 200px); }
 canvas { position: absolute; left: 0; top: 0; display: block; -webkit-tap-highlight-color: transparent; }
@@ -3069,10 +3180,6 @@ class NightGraphCard extends HTMLElement {
     };
     this.chart.onClickSeries = (s) => { if (s && s.entity && this._config.click_opens_more_info !== false) this._moreInfo(s.entity); };
     this.$.reset.addEventListener('click', () => this.chart.resetZoom());
-    this.$.states.addEventListener('click', (e) => {
-      const el = e.target.closest('[data-entity]');
-      if (el) this._moreInfo(el.dataset.entity);
-    });
     const onLegend = (e) => {
       const el = e.target.closest('[data-idx]');
       if (!el) return;
@@ -3080,6 +3187,12 @@ class NightGraphCard extends HTMLElement {
       if (this._hiddenRuntime.has(key)) this._hiddenRuntime.delete(key); else this._hiddenRuntime.add(key);
       this._render();
     };
+    this.$.states.addEventListener('click', (e) => {
+      // legend in the header: the name toggles the series, the value opens the entity
+      if (e.target.closest('.n[data-idx]')) { onLegend(e); return; }
+      const el = e.target.closest('[data-entity]');
+      if (el) this._moreInfo(el.dataset.entity);
+    });
     this.$.legendTop.addEventListener('click', onLegend);
     this.$.legendBottom.addEventListener('click', onLegend);
   }
@@ -3124,6 +3237,7 @@ class NightGraphCard extends HTMLElement {
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
+    setLocale(hass);
     if (!this._config) return;
     if (first) { this._update(true); return; }
     // Live updates: append new states to history series; re-render if anything we show changed.
@@ -3674,7 +3788,7 @@ class NightGraphCard extends HTMLElement {
       const v = this._transform(ec, p[1]);
       const di = dayIndex.get(startOfDay(p[0]));
       if (di === undefined) continue;
-      cells[di][new Date(p[0]).getHours()] = v;
+      cells[di][wallParts(p[0]).h] = v;
       if (v < mn) mn = v;
       if (v > mx) mx = v;
     }
@@ -3700,11 +3814,19 @@ class NightGraphCard extends HTMLElement {
       decimals: s.decimals,
       name: s.name,
       thStrength: s.thStrength,
-      rowLabel: (r) => String(r).padStart(2, '0'),
+      // 00–23, or "12 AM"… on a 12-hour clock
+      rowLabel: (r) => (/h1[12]/.test(dateFormat(L, { hour: 'numeric' }).resolvedOptions().hourCycle || '')
+        ? dateFormat(L, { hour: 'numeric' }).format(new Date(wallTime(2000, 0, 1, r)))
+        : String(r).padStart(2, '0')),
       colLabel: (d, cw) => (cw > 34
         ? dateFormat(L, { weekday: 'short', day: 'numeric' }).format(new Date(d))
         : dateFormat(L, { day: 'numeric' }).format(new Date(d))),
-      cellTitle: (d, r) => `${dateFormat(L, { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(d))}, ${String(r).padStart(2, '0')}:00–${String((r + 1) % 24).padStart(2, '0')}:00`,
+      cellTitle: (d, r) => {
+        const hf = dateFormat(L, { hour: '2-digit', minute: '2-digit' });
+        const w = wallParts(d);
+        const t0 = wallTime(w.y, w.mo, w.d, r);
+        return `${dateFormat(L, { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(d))}, ${hf.format(new Date(t0))}–${hf.format(new Date(t0 + HOUR))}`;
+      },
     };
   }
 
@@ -3730,18 +3852,32 @@ class NightGraphCard extends HTMLElement {
 
     // states row (current values)
     const statesOn = show.states && show.header && (kind === 'time');
+    // legend_position: header: the current values are the legend (only when they are shown)
+    const headerLegend = statesOn && show.legend && show.legend_position === 'header';
     this.$.states.hidden = !statesOn;
     if (statesOn) {
-      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && (!s.hidden || s.headerOnly)).map((s) => `
-        <div class="state" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
+      this.$.states.innerHTML = model.series.filter((s) => {
+        const ec = c.entities[+s.id];
+        // as the legend: also series switched off here, and the ones without a value shown (name only)
+        if (headerLegend) return !ec.hidden && !(ec.hide_state && (ec.hide_in_graph || ec.hide_in_legend));
+        return !ec.hide_state && (!s.hidden || s.headerOnly);
+      }).map((s) => {
+        const ec = c.entities[+s.id];
+        const toggle = headerLegend && !s.headerOnly && !ec.hide_in_legend;
+        const off = toggle && this._hiddenRuntime.has(s.id);
+        const name = `<div class="n"${toggle ? ` data-idx="${s.id}" title="Show / hide in the chart"` : ''}><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>`;
+        if (headerLegend && ec.hide_state) return `<div class="state mini${off ? ' off' : ''}">${name}</div>`;
+        return `
+        <div class="state${off ? ' off' : ''}" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
           <div class="v">${esc(fmtNum(s.current != null ? s.current : lastValue(s.points), s.decimals, model.locale))}<span class="u">${esc(s.unit || '')}</span></div>
-          <div class="n"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>
-        </div>`).join('');
+          ${name}
+        </div>`;
+      }).join('');
     }
 
     // legend
     // (legend_position: none hides it, like show.legend: false)
-    const legendOn = show.legend && show.legend_position !== 'none' && kind !== 'gauge' && kind !== 'sparkline';
+    const legendOn = show.legend && show.legend_position !== 'none' && !headerLegend && kind !== 'gauge' && kind !== 'sparkline';
     const top = show.legend_position === 'top';
     const legendEl = top ? this.$.legendTop : this.$.legendBottom;
     (top ? this.$.legendBottom : this.$.legendTop).hidden = true;
@@ -3858,7 +3994,7 @@ const OPT = {
   stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
   aggregate: [['auto', 'Auto'], ['mean', 'Mean (time weighted)'], ['min', 'Min'], ['max', 'Max'], ['median', 'Median'], ['first', 'First'], ['last', 'Last'], ['sum', 'Sum of samples'], ['delta', 'Delta (increase, for counters)'], ['count', 'Count of changes']],
   curve: [['smooth', 'Smooth'], ['linear', 'Linear'], ['step', 'Step']],
-  legend_position: [['bottom', 'Bottom'], ['top', 'Top'], ['none', 'None (hidden)']],
+  legend_position: [['bottom', 'Bottom'], ['top', 'Top'], ['header', 'In the header (the current values)'], ['none', 'None (hidden)']],
   series_type: [['', 'Same as chart'], ['line', 'Line'], ['area', 'Area'], ['bar', 'Bar']],
   axis: [['left', 'Left'], ['right', 'Right']],
   scheme: [['mono', 'Entity color'], ['thermal', 'Thermal'], ['viridis', 'Viridis'], ['night', 'Night'], ['ocean', 'Ocean'], ['fire', 'Fire']],
@@ -3945,6 +4081,7 @@ class NightGraphCardEditor extends HTMLElement {
   }
 
   set hass(hass) {
+    setLocale(hass);
     const n = hass ? Object.keys(hass.states).length : 0;
     const first = !this._hass;
     this._hass = hass;
@@ -3993,7 +4130,7 @@ class NightGraphCardEditor extends HTMLElement {
   _pointsHint(pts) {
     if (!pts.length) return '<p class="hint">Preview: no points.</p>';
     const L = (this._hass.locale && this._hass.locale.language) || undefined;
-    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const fmt = (t) => dateFormat(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(t));
     const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
     return `<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
   }
@@ -4024,7 +4161,7 @@ class NightGraphCardEditor extends HTMLElement {
     }
     if (!pts.length) return `${warn}<p class="hint">Preview: no points. ${ec.row_match ? 'Check that the pattern matches, and the time of each row.' : 'Check the time of each row.'}</p>`;
     const L = (this._hass.locale && this._hass.locale.language) || undefined;
-    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const fmt = (t) => dateFormat(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(t));
     const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
     return `${warn}<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
   }

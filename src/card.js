@@ -88,6 +88,10 @@ ha-card.transparent { background: none; box-shadow: none; border: none; }
 .state .v { font-size: var(--ng-fs-value, 24px); font-weight: 500; color: var(--primary-text-color); line-height: 1.2; white-space: nowrap; }
 .state .u { font-size: var(--ng-fs-unit, 14px); color: var(--secondary-text-color); margin-left: 2px; font-weight: 400; }
 .state .n { font-size: var(--ng-fs-name, 12px); color: var(--secondary-text-color); display: flex; align-items: center; gap: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.states .n[data-idx] { cursor: pointer; }
+.state.off .n { opacity: .45; text-decoration: line-through; }
+.state.off .v { opacity: .45; }
+.state.mini { align-self: flex-end; cursor: default; }
 .dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
 .chart { position: relative; flex: 1 1 auto; min-height: var(--ng-height, 200px); }
 canvas { position: absolute; left: 0; top: 0; display: block; -webkit-tap-highlight-color: transparent; }
@@ -163,10 +167,6 @@ class NightGraphCard extends HTMLElement {
     };
     this.chart.onClickSeries = (s) => { if (s && s.entity && this._config.click_opens_more_info !== false) this._moreInfo(s.entity); };
     this.$.reset.addEventListener('click', () => this.chart.resetZoom());
-    this.$.states.addEventListener('click', (e) => {
-      const el = e.target.closest('[data-entity]');
-      if (el) this._moreInfo(el.dataset.entity);
-    });
     const onLegend = (e) => {
       const el = e.target.closest('[data-idx]');
       if (!el) return;
@@ -174,6 +174,12 @@ class NightGraphCard extends HTMLElement {
       if (this._hiddenRuntime.has(key)) this._hiddenRuntime.delete(key); else this._hiddenRuntime.add(key);
       this._render();
     };
+    this.$.states.addEventListener('click', (e) => {
+      // legend in the header: the name toggles the series, the value opens the entity
+      if (e.target.closest('.n[data-idx]')) { onLegend(e); return; }
+      const el = e.target.closest('[data-entity]');
+      if (el) this._moreInfo(el.dataset.entity);
+    });
     this.$.legendTop.addEventListener('click', onLegend);
     this.$.legendBottom.addEventListener('click', onLegend);
   }
@@ -218,6 +224,7 @@ class NightGraphCard extends HTMLElement {
   set hass(hass) {
     const first = !this._hass;
     this._hass = hass;
+    setLocale(hass);
     if (!this._config) return;
     if (first) { this._update(true); return; }
     // Live updates: append new states to history series; re-render if anything we show changed.
@@ -768,7 +775,7 @@ class NightGraphCard extends HTMLElement {
       const v = this._transform(ec, p[1]);
       const di = dayIndex.get(startOfDay(p[0]));
       if (di === undefined) continue;
-      cells[di][new Date(p[0]).getHours()] = v;
+      cells[di][wallParts(p[0]).h] = v;
       if (v < mn) mn = v;
       if (v > mx) mx = v;
     }
@@ -794,11 +801,19 @@ class NightGraphCard extends HTMLElement {
       decimals: s.decimals,
       name: s.name,
       thStrength: s.thStrength,
-      rowLabel: (r) => String(r).padStart(2, '0'),
+      // 00–23, or "12 AM"… on a 12-hour clock
+      rowLabel: (r) => (/h1[12]/.test(dateFormat(L, { hour: 'numeric' }).resolvedOptions().hourCycle || '')
+        ? dateFormat(L, { hour: 'numeric' }).format(new Date(wallTime(2000, 0, 1, r)))
+        : String(r).padStart(2, '0')),
       colLabel: (d, cw) => (cw > 34
         ? dateFormat(L, { weekday: 'short', day: 'numeric' }).format(new Date(d))
         : dateFormat(L, { day: 'numeric' }).format(new Date(d))),
-      cellTitle: (d, r) => `${dateFormat(L, { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(d))}, ${String(r).padStart(2, '0')}:00–${String((r + 1) % 24).padStart(2, '0')}:00`,
+      cellTitle: (d, r) => {
+        const hf = dateFormat(L, { hour: '2-digit', minute: '2-digit' });
+        const w = wallParts(d);
+        const t0 = wallTime(w.y, w.mo, w.d, r);
+        return `${dateFormat(L, { weekday: 'short', day: 'numeric', month: 'short' }).format(new Date(d))}, ${hf.format(new Date(t0))}–${hf.format(new Date(t0 + HOUR))}`;
+      },
     };
   }
 
@@ -824,18 +839,32 @@ class NightGraphCard extends HTMLElement {
 
     // states row (current values)
     const statesOn = show.states && show.header && (kind === 'time');
+    // legend_position: header: the current values are the legend (only when they are shown)
+    const headerLegend = statesOn && show.legend && show.legend_position === 'header';
     this.$.states.hidden = !statesOn;
     if (statesOn) {
-      this.$.states.innerHTML = model.series.filter((s) => !c.entities[+s.id].hide_state && (!s.hidden || s.headerOnly)).map((s) => `
-        <div class="state" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
+      this.$.states.innerHTML = model.series.filter((s) => {
+        const ec = c.entities[+s.id];
+        // as the legend: also series switched off here, and the ones without a value shown (name only)
+        if (headerLegend) return !ec.hidden && !(ec.hide_state && (ec.hide_in_graph || ec.hide_in_legend));
+        return !ec.hide_state && (!s.hidden || s.headerOnly);
+      }).map((s) => {
+        const ec = c.entities[+s.id];
+        const toggle = headerLegend && !s.headerOnly && !ec.hide_in_legend;
+        const off = toggle && this._hiddenRuntime.has(s.id);
+        const name = `<div class="n"${toggle ? ` data-idx="${s.id}" title="Show / hide in the chart"` : ''}><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>`;
+        if (headerLegend && ec.hide_state) return `<div class="state mini${off ? ' off' : ''}">${name}</div>`;
+        return `
+        <div class="state${off ? ' off' : ''}" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
           <div class="v">${esc(fmtNum(s.current != null ? s.current : lastValue(s.points), s.decimals, model.locale))}<span class="u">${esc(s.unit || '')}</span></div>
-          <div class="n"><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>
-        </div>`).join('');
+          ${name}
+        </div>`;
+      }).join('');
     }
 
     // legend
     // (legend_position: none hides it, like show.legend: false)
-    const legendOn = show.legend && show.legend_position !== 'none' && kind !== 'gauge' && kind !== 'sparkline';
+    const legendOn = show.legend && show.legend_position !== 'none' && !headerLegend && kind !== 'gauge' && kind !== 'sparkline';
     const top = show.legend_position === 'top';
     const legendEl = top ? this.$.legendTop : this.$.legendBottom;
     (top ? this.$.legendBottom : this.$.legendTop).hidden = true;

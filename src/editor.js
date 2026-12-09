@@ -29,7 +29,7 @@ const OPT = {
   stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
   aggregate: [['auto', 'Auto'], ['mean', 'Mean (time weighted)'], ['min', 'Min'], ['max', 'Max'], ['median', 'Median'], ['first', 'First'], ['last', 'Last'], ['sum', 'Sum of samples'], ['delta', 'Delta (increase, for counters)'], ['count', 'Count of changes']],
   curve: [['smooth', 'Smooth'], ['linear', 'Linear'], ['step', 'Step']],
-  legend_position: [['bottom', 'Bottom'], ['top', 'Top'], ['none', 'None (hidden)']],
+  legend_position: [['bottom', 'Bottom'], ['top', 'Top'], ['header', 'In the header (the current values)'], ['none', 'None (hidden)']],
   series_type: [['', 'Same as chart'], ['line', 'Line'], ['area', 'Area'], ['bar', 'Bar']],
   axis: [['left', 'Left'], ['right', 'Right']],
   scheme: [['mono', 'Entity color'], ['thermal', 'Thermal'], ['viridis', 'Viridis'], ['night', 'Night'], ['ocean', 'Ocean'], ['fire', 'Fire']],
@@ -116,6 +116,7 @@ class NightGraphCardEditor extends HTMLElement {
   }
 
   set hass(hass) {
+    setLocale(hass);
     const n = hass ? Object.keys(hass.states).length : 0;
     const first = !this._hass;
     this._hass = hass;
@@ -164,7 +165,7 @@ class NightGraphCardEditor extends HTMLElement {
   _pointsHint(pts) {
     if (!pts.length) return '<p class="hint">Preview: no points.</p>';
     const L = (this._hass.locale && this._hass.locale.language) || undefined;
-    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const fmt = (t) => dateFormat(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(t));
     const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
     return `<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
   }
@@ -195,7 +196,7 @@ class NightGraphCardEditor extends HTMLElement {
     }
     if (!pts.length) return `${warn}<p class="hint">Preview: no points. ${ec.row_match ? 'Check that the pattern matches, and the time of each row.' : 'Check the time of each row.'}</p>`;
     const L = (this._hass.locale && this._hass.locale.language) || undefined;
-    const fmt = (t) => new Date(t).toLocaleString(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' });
+    const fmt = (t) => dateFormat(L, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(new Date(t));
     const shown = pts.slice(0, 3).map(([t, v]) => `${esc(fmt(t))} → <b>${v == null ? '–' : esc(fmtNum(v, null, L))}</b>`).join(' · ');
     return `${warn}<p class="hint">Preview (${pts.length} points): ${shown}${pts.length > 3 ? ' …' : ''}</p>`;
   }

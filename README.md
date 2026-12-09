@@ -12,7 +12,8 @@ Fast, good-looking charts for Home Assistant dashboards. NightGraph draws everyt
 - **Mixed charts:** draw each entity as a line, area or bar on the same chart, with a second Y axis on the right.
 - **Bar grouping:** group into 5 min, 15 min, hour, day, week, month or year buckets, using mean (time weighted), min, max, median, first, last, sum, count or delta (for counters/meters). Bars can be stacked.
 - **Thresholds:** dashed lines with labels, shaded bands, threshold-colored lines/bars/gauges/heatmaps.
-- **Interactive:** hover/tap tooltips, zoom by dragging, scroll wheel or pinch (double-click or double-tap to reset), click the legend to hide series, click a value to open the entity's details.
+- **Interactive:** hover/tap tooltips (with many entities they fit in columns), zoom by dragging, scroll wheel or pinch, all the way down to seconds (double-click or double-tap to reset), click the legend to hide series, click a value to open the entity's details.
+- **Localized like Home Assistant:** follows your profile's language, time format (12/24 h), number format, first day of the week and time zone (your browser's or the server's).
 - **Live:** new states appear instantly without re-fetching.
 - **Extras:** min/max markers, average lines, min/avg/max in the legend, smooth/linear/step curves, dash patterns, neon glow, attributes of any type as series (numbers, text with numbers, lists, objects, JSON strings), multiply/offset/invert transforms, calendar periods (today, this week, last month…).
 - Follows your Home Assistant theme (light and dark).
@@ -170,7 +171,7 @@ entities:
 | `donut_width` / `donut_label` | | Ring width (0–1) and center text |
 | `show` | | See below |
 
-`show` options: `header`, `states`, `legend`, `legend_position` (`bottom`/`top`/`none`; `none` hides the legend), `legend_values`, `tooltip`, `grid`, `x_axis`, `y_axis`, `points`, `min_max`, `average`, `thresholds`, `threshold_bands`, `glow`, `pie_labels`.
+`show` options: `header`, `states`, `legend`, `legend_position` (`bottom`/`top`/`header`/`none`; `header` makes the current values the legend, so there's just one row: click a name to hide its series, click a value to open the entity. Entities with `hide_state` are listed there by name only. `none` hides the legend), `legend_values`, `tooltip`, `grid`, `x_axis`, `y_axis`, `points`, `min_max`, `average`, `thresholds`, `threshold_bands`, `glow`, `pie_labels`.
 
 ### Entity
 

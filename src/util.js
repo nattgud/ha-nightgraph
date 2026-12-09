@@ -219,7 +219,10 @@ function numberFormat(locale, opts) {
   const key = locale + JSON.stringify(opts);
   let f = _nf.get(key);
   if (!f) {
-    try { f = new Intl.NumberFormat(locale, opts); } catch (e) { f = new Intl.NumberFormat('en', opts); }
+    // Home Assistant's number format (if chosen) instead of the language's
+    const loc = NG_LOC.num ? (NG_LOC.num.length ? NG_LOC.num : undefined) : locale;
+    const o = NG_LOC.grouping === false ? { ...opts, useGrouping: false } : opts;
+    try { f = new Intl.NumberFormat(loc, o); } catch (e) { f = new Intl.NumberFormat('en', o); }
     _nf.set(key, f);
   }
   return f;
@@ -283,35 +286,107 @@ function niceTicks(min, max, count, fixedMin, fixedMax) {
 
 /* ------------------------------- time ---------------------------------- */
 
+/* Home Assistant's own localization (profile settings): language, time format (12/24 h), number format,
+ * first day of the week and time zone (browser or server). Set from hass by every card; with no
+ * hass.locale everything follows the language and the browser's time zone, Monday first, as before. */
+const NG_LOC = { key: '', hc: null, num: null, grouping: undefined, firstDay: 1, tz: null };
+
+function setLocale(hass) {
+  const l = (hass && hass.locale) || {};
+  const lang = l.language || (hass && hass.language) || undefined;
+  const tz = l.time_zone === 'server' && hass.config && hass.config.time_zone ? hass.config.time_zone : null;
+  const key = JSON.stringify([lang, l.time_format, l.number_format, l.first_weekday, tz]);
+  if (key === NG_LOC.key) return;
+  NG_LOC.key = key;
+  _df.clear(); _nf.clear(); _tzOff.clear();
+  // 12 or 24 hours: '12' / '24' as chosen, 'system' as the browser's own locale, 'language' (default) as the language
+  const tf = String(l.time_format || 'language');
+  NG_LOC.hc = tf === '12' ? 'h12' : tf === '24' ? 'h23'
+    : tf === 'system' ? (/h1[12]/.test(new Intl.DateTimeFormat(undefined, { hour: 'numeric' }).resolvedOptions().hourCycle || '') ? 'h12' : 'h23')
+      : null;
+  // numbers, as Home Assistant maps them
+  const nf = String(l.number_format || 'language');
+  NG_LOC.num = { system: [], comma_decimal: ['en-US', 'en'], decimal_comma: ['de', 'es', 'it'], space_comma: ['fr', 'sv', 'cs'], none: ['en-US'] }[nf] || null;
+  NG_LOC.grouping = nf === 'none' ? false : undefined;
+  // first day of the week: 1 = Monday … 7 = Sunday
+  const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
+  const fw = String(l.first_weekday || 'language');
+  let first = days.indexOf(fw) + 1;
+  if (!first && l.first_weekday) {
+    try {
+      const loc = new Intl.Locale(lang || navigator.language);
+      const wi = loc.getWeekInfo ? loc.getWeekInfo() : loc.weekInfo;
+      first = (wi && wi.firstDay) || 1;
+    } catch (e) { first = 1; }
+  }
+  NG_LOC.firstDay = first || 1;
+  // a time zone name the browser doesn't know: stay with the browser's own
+  try { if (tz) new Intl.DateTimeFormat('en', { timeZone: tz }); NG_LOC.tz = tz; } catch (e) { NG_LOC.tz = null; }
+}
+
 const _df = new Map();
 function dateFormat(locale, opts) {
   const key = locale + JSON.stringify(opts);
   let f = _df.get(key);
   if (!f) {
-    try { f = new Intl.DateTimeFormat(locale, opts); } catch (e) { f = new Intl.DateTimeFormat('en', opts); }
+    let o = { ...opts };
+    if (NG_LOC.tz) o.timeZone = NG_LOC.tz;
+    if (o.hour && NG_LOC.hc) o.hourCycle = NG_LOC.hc;
+    const make = (oo) => { try { return new Intl.DateTimeFormat(locale, oo); } catch (e) { return new Intl.DateTimeFormat('en', oo); } };
+    f = make(o);
+    // 12-hour clocks: "2:00 PM", not "02:00 PM"
+    if (o.hour === '2-digit' && /h1[12]/.test(f.resolvedOptions().hourCycle || '')) f = make({ ...o, hour: 'numeric' });
     _df.set(key, f);
   }
   return f;
 }
 
-function startOfDay(t) { const d = new Date(t); d.setHours(0, 0, 0, 0); return d.getTime(); }
-function startOfWeek(t) {
-  const d = new Date(startOfDay(t));
-  d.setDate(d.getDate() - ((d.getDay() + 6) % 7));
-  return d.getTime();
+/* Calendar math in the chosen time zone: "wall" time is a number whose UTC fields are the clock on the wall. */
+const _tzOff = new Map();
+let _tzFmt = null;
+function tzOffset(t) {
+  if (!NG_LOC.tz) return -new Date(t).getTimezoneOffset() * MIN;
+  const k = Math.floor(t / (15 * MIN));
+  let o = _tzOff.get(k);
+  if (o === undefined) {
+    const p = {};
+    if (!_tzFmt || _tzFmt.resolvedOptions().timeZone !== NG_LOC.tz) {
+      _tzFmt = new Intl.DateTimeFormat('en-US', { timeZone: NG_LOC.tz, year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', second: 'numeric', hourCycle: 'h23' });
+    }
+    for (const x of _tzFmt.formatToParts(new Date(k * 15 * MIN))) p[x.type] = x.value;
+    o = Date.UTC(+p.year, +p.month - 1, +p.day, +p.hour % 24, +p.minute, +p.second) - k * 15 * MIN;
+    if (_tzOff.size > 5000) _tzOff.clear();
+    _tzOff.set(k, o);
+  }
+  return o;
 }
-function startOfMonth(t) { const d = new Date(startOfDay(t)); d.setDate(1); return d.getTime(); }
-function startOfYear(t) { const d = new Date(startOfMonth(t)); d.setMonth(0); return d.getTime(); }
+function toWall(t) { return t + tzOffset(t); }
+function fromWall(w) { let t = w - tzOffset(w); t = w - tzOffset(t); return t; }
+/** Clock fields of a time, in the chosen time zone: { y, mo (0–11), d, h, mi, s, wd (0 = Sunday) } */
+function wallParts(t) {
+  const d = new Date(toWall(t));
+  return { y: d.getUTCFullYear(), mo: d.getUTCMonth(), d: d.getUTCDate(), h: d.getUTCHours(), mi: d.getUTCMinutes(), s: d.getUTCSeconds(), wd: d.getUTCDay() };
+}
+function wallTime(y, mo, d, h = 0, mi = 0, s = 0) { return fromWall(Date.UTC(y, mo, d, h, mi, s)); }
+
+function startOfDay(t) { const p = wallParts(t); return wallTime(p.y, p.mo, p.d); }
+function startOfWeek(t) {
+  const p = wallParts(t);
+  return wallTime(p.y, p.mo, p.d - ((p.wd - (NG_LOC.firstDay % 7) + 7) % 7));
+}
+function startOfMonth(t) { const p = wallParts(t); return wallTime(p.y, p.mo, 1); }
+function startOfYear(t) { return wallTime(wallParts(t).y, 0, 1); }
 function addUnit(t, unit, n = 1) {
-  const d = new Date(t);
+  const p = wallParts(t);
+  const ms = toWall(t) % 1000;
   switch (unit) {
     case '5minute': return t + 5 * MIN * n;
     case '15minute': return t + 15 * MIN * n;
-    case 'hour': d.setHours(d.getHours() + n); return d.getTime();
-    case 'day': d.setDate(d.getDate() + n); return d.getTime();
-    case 'week': d.setDate(d.getDate() + 7 * n); return d.getTime();
-    case 'month': d.setMonth(d.getMonth() + n); return d.getTime();
-    case 'year': d.setFullYear(d.getFullYear() + n); return d.getTime();
+    case 'hour': return t + n * HOUR;
+    case 'day': return wallTime(p.y, p.mo, p.d + n, p.h, p.mi, p.s) + ms;
+    case 'week': return wallTime(p.y, p.mo, p.d + 7 * n, p.h, p.mi, p.s) + ms;
+    case 'month': return wallTime(p.y, p.mo + n, p.d, p.h, p.mi, p.s) + ms;
+    case 'year': return wallTime(p.y + n, p.mo, p.d, p.h, p.mi, p.s) + ms;
     default: return t + n * HOUR;
   }
 }
@@ -319,7 +394,7 @@ function floorUnit(t, unit) {
   switch (unit) {
     case '5minute': return Math.floor(t / (5 * MIN)) * 5 * MIN;
     case '15minute': return Math.floor(t / (15 * MIN)) * 15 * MIN;
-    case 'hour': { const d = new Date(t); d.setMinutes(0, 0, 0); return d.getTime(); }
+    case 'hour': return fromWall(Math.floor(toWall(t) / HOUR) * HOUR);
     case 'day': return startOfDay(t);
     case 'week': return startOfWeek(t);
     case 'month': return startOfMonth(t);
@@ -340,8 +415,8 @@ function timeTicks(start, end, maxTicks, opts) {
     return timeTicksFrom(start, end, [fixed, 'ms']);
   }
   const steps = [
-    // seconds and 2 min only when asked for more labels, so the default stays as before
-    ...(opts && opts.fine ? [[5000, 'ms'], [10000, 'ms'], [15000, 'ms'], [30000, 'ms']] : []),
+    // seconds: only reached when zoomed in to a few minutes or less
+    [1000, 'ms'], [2000, 'ms'], [5000, 'ms'], [10000, 'ms'], [15000, 'ms'], [30000, 'ms'],
     [MIN, 'ms'], ...(opts && opts.fine ? [[2 * MIN, 'ms']] : []), [5 * MIN, 'ms'], [10 * MIN, 'ms'], [15 * MIN, 'ms'], [30 * MIN, 'ms'],
     [HOUR, 'ms'], [2 * HOUR, 'ms'], [3 * HOUR, 'ms'], [6 * HOUR, 'ms'], [12 * HOUR, 'ms'],
     [1, 'day'], [2, 'day'], [7, 'week'], [1, 'month'], [3, 'month'], [6, 'month'], [1, 'year'],
@@ -359,7 +434,7 @@ function timeTicksFrom(start, end, pick) {
   const ticks = [];
   const [n, kind] = pick;
   if (kind === 'ms') {
-    const off = -new Date(start).getTimezoneOffset() * MIN;
+    const off = tzOffset(start);
     for (let t = Math.ceil((start + off) / n) * n - off; t <= end && ticks.length < 500; t += n) ticks.push(t);
     return { ticks, unit: n >= DAY ? 'day' : n % MIN ? 'sec' : 'time' };
   }
@@ -368,7 +443,7 @@ function timeTicksFrom(start, end, pick) {
   if (kind === 'week') { t = startOfWeek(start); if (t < start) t = addUnit(t, 'week'); }
   if (kind === 'month') {
     t = startOfMonth(start);
-    while (t < start || new Date(t).getMonth() % n) t = addUnit(t, 'month');
+    while (t < start || wallParts(t).mo % n) t = addUnit(t, 'month');
   }
   if (kind === 'year') { t = startOfYear(start); if (t < start) t = addUnit(t, 'year'); }
   for (; t <= end && ticks.length < 500; t = addUnit(t, kind === 'week' ? 'week' : kind, kind === 'week' ? 1 : n)) ticks.push(t);
@@ -377,24 +452,26 @@ function timeTicksFrom(start, end, pick) {
 
 function fmtTimeTick(t, unit, locale) {
   const d = new Date(t);
+  const w = wallParts(t);
   if (unit === 'sec') return dateFormat(locale, { hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(d);
   if (unit === 'time') {
-    if (d.getHours() === 0 && d.getMinutes() === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
+    if (w.h === 0 && w.mi === 0) return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
     return dateFormat(locale, { hour: '2-digit', minute: '2-digit' }).format(d);
   }
   if (unit === 'day') return dateFormat(locale, { day: 'numeric', month: 'short' }).format(d);
   if (unit === 'month') {
-    return d.getMonth() === 0
+    return w.mo === 0
       ? dateFormat(locale, { month: 'short', year: 'numeric' }).format(d)
       : dateFormat(locale, { month: 'short' }).format(d);
   }
-  return String(d.getFullYear());
+  return String(w.y);
 }
 
 function fmtDateTime(t, locale, unit) {
   const d = new Date(t);
   if (unit === 'month') return dateFormat(locale, { month: 'long', year: 'numeric' }).format(d);
-  if (unit === 'year') return String(d.getFullYear());
+  if (unit === 'year') return String(wallParts(t).y);
+  if (unit === 'sec') return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }).format(d);
   if (unit === 'day' || unit === 'week') return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }).format(d);
   return dateFormat(locale, { weekday: 'short', day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(d);
 }
@@ -569,6 +646,11 @@ function attrTime(v) {
   // "2026-12-08 6:00" / "2026-12-08T6:00": a space or a one-digit hour trips up some browsers
   s = s.replace(/^(\d{4}-\d{2}-\d{2})[T ](\d)(?=:)/, '$1T0$2').replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:)/, '$1T$2');
   if (/^\d{4}-\d{2}-\d{2}$/.test(s)) s += 'T00:00'; // a plain date is local midnight, not UTC
+  // a time without a zone is on the wall clock of the chosen time zone (the server's, if Home Assistant uses it)
+  if (NG_LOC.tz && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(s)) {
+    const w = Date.parse(s + 'Z');
+    return isFinite(w) ? fromWall(w) : null;
+  }
   const t = Date.parse(s);
   return isFinite(t) ? t : null;
 }
@@ -749,9 +831,9 @@ function partsTime(parts) {
   let d0 = date != null ? attrTime(date) : Date.now();
   if (d0 == null) return null;
   if (y != null || mo != null || day != null) {
-    const d = new Date(d0);
-    const yr = y == null ? d.getFullYear() : +y < 100 ? 2000 + +y : +y;
-    d0 = new Date(yr, mo == null ? d.getMonth() : +mo - 1, day == null ? d.getDate() : +day).getTime();
+    const d = wallParts(d0);
+    const yr = y == null ? d.y : +y < 100 ? 2000 + +y : +y;
+    d0 = wallTime(yr, mo == null ? d.mo : +mo - 1, day == null ? d.d : +day);
   }
   h = +h || 0;
   if (ap != null) {
@@ -759,7 +841,7 @@ function partsTime(parts) {
     if (pm && h < 12) h += 12;
     if (!pm && h >= 12 && h < 13) h -= 12;
   }
-  return startOfDay(d0) + h * HOUR + (+m || 0) * MIN + (+s || 0) * 1000;
+  return fromWall(toWall(startOfDay(d0)) + h * HOUR + (+m || 0) * MIN + (+s || 0) * 1000);
 }
 
 /** A row pattern as a RegExp. "t{h}" style: {name} captures a part, everything else is literal, the whole text must match.
