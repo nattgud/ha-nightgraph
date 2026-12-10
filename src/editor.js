@@ -842,6 +842,7 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },
       { p: 'decimals', l: 'Decimals (all values)', t: 'number', min: 0, max: 6, step: 1 },
       { p: 'zoom', l: 'Zoom (drag, scroll wheel or pinch; double-click/double-tap resets)', t: 'bool', if: () => time, rr: true },
+      { p: 'tooltip_match', l: 'Tooltip values', t: 'select', o: [['time', 'Only entities with a point at that time'], ['nearest', 'Every entity\'s nearest point']], if: () => time },
       { p: 'zoom_wheel', l: 'Scroll wheel zoom', t: 'select', o: [['always', 'Always'], ['ctrl', 'Only with Ctrl / ⌘'], ['off', 'Off']], if: () => time && this._val('zoom') !== false },
       { p: 'brush.enabled', l: 'Brush: small overview chart below (drag to choose what the main chart shows)', t: 'bool', full: true, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
       { p: 'brush.height', l: 'Brush height (px)', t: 'number', min: 24, max: 400, step: 4, ph: '60', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },

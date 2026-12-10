@@ -1,7 +1,7 @@
-/*! NightGraph v1.8.9 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.8.10 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.8.9';
+const NG_VERSION = '1.8.10';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -2078,6 +2078,37 @@ class NGChart {
       }
       if (!pt || pt[1] == null) continue;
       items.push({ s, pt });
+    }
+    // only values at the hovered time: snap to the data point nearest the pointer, and leave out entities
+    // with no point there (a step line holds its value, so it has one). tooltip_match: nearest = every
+    // entity's nearest point, as before 1.8.10.
+    if (!hoverBucket && items.length && String(o.tooltip_match || 'time').toLowerCase() !== 'nearest') {
+      const px = (it) => X(it.pt[0]);
+      let ref = null;
+      for (const it of items) {
+        if (it.s.type === 'bar' || it.s.curve === 'step') continue;
+        const dx = Math.abs(px(it) - this.pointer.x);
+        const dy = Math.abs(Y(axOf(it.s), it.pt[1]) - this.pointer.y);
+        if (!ref || dx < ref.dx - 0.5 || (Math.abs(dx - ref.dx) <= 0.5 && dy < ref.dy)) ref = { it, dx, dy };
+      }
+      if (ref) {
+        const rx = px(ref.it);
+        const rt = ref.it.pt[0];
+        const kept = [];
+        for (const it of items) {
+          if (it.s.type === 'bar' || it.s.curve === 'step' || it === ref.it) { kept.push(it); continue; }
+          // this entity's own point nearest the snapped time, if it is close enough to count as "at that time"
+          const pts = it.s.points;
+          const i = binarySearch(pts, rt);
+          const c = [pts[i], pts[i + 1]].filter((p) => p && p[1] != null && Math.abs(X(p[0]) - rx) <= 6)
+            .sort((p, q) => Math.abs(p[0] - rt) - Math.abs(q[0] - rt))[0];
+          if (c) kept.push({ s: it.s, pt: c });
+        }
+        items.length = 0;
+        items.push(...kept);
+        hx = rx;
+        headerT = ref.it.pt[0];
+      }
     }
     if (!items.length) return;
     ctx.save();
@@ -4820,6 +4851,7 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'show.legend_position', l: 'Legend position', t: 'select', o: OPT.legend_position, if: () => this._val('show.legend') && !['gauge', 'sparkline'].includes(type) },
       { p: 'decimals', l: 'Decimals (all values)', t: 'number', min: 0, max: 6, step: 1 },
       { p: 'zoom', l: 'Zoom (drag, scroll wheel or pinch; double-click/double-tap resets)', t: 'bool', if: () => time, rr: true },
+      { p: 'tooltip_match', l: 'Tooltip values', t: 'select', o: [['time', 'Only entities with a point at that time'], ['nearest', 'Every entity\'s nearest point']], if: () => time },
       { p: 'zoom_wheel', l: 'Scroll wheel zoom', t: 'select', o: [['always', 'Always'], ['ctrl', 'Only with Ctrl / ⌘'], ['off', 'Off']], if: () => time && this._val('zoom') !== false },
       { p: 'brush.enabled', l: 'Brush: small overview chart below (drag to choose what the main chart shows)', t: 'bool', full: true, if: () => ['line', 'area', 'bar'].includes(type), rr: true },
       { p: 'brush.height', l: 'Brush height (px)', t: 'number', min: 24, max: 400, step: 4, ph: '60', if: () => ['line', 'area', 'bar'].includes(type) && this._brushOn() },

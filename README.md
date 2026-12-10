@@ -156,6 +156,7 @@ entities:
 | `threshold_outline_width` | `1.5` | Outline width in px for `threshold_style: outline`. Can be set per entity |
 | `fit_thresholds` | `false` | Always include thresholds in the Y range |
 | `zoom` | `true` | Zoom by dragging with the mouse, the scroll wheel or pinching on touch screens. Drag with one finger to pan a zoomed chart, horizontal scroll pans too. Double-click or double-tap resets |
+| `tooltip_match` | `time` | Which values the tooltip shows on line/area charts: `time` snaps to the data point nearest the pointer and lists only the entities that have a point at that same time (step lines and bars always show their value); `nearest` lists every entity's nearest point, wherever it is |
 | `zoom_wheel` | `always` | Scroll wheel zoom: `always`, `ctrl` (only with Ctrl/⌘ held) or `off`. When the chart is fully zoomed out, scrolling down scrolls the page |
 | `brush` | off | Small overview chart below the main chart (line/area/bar), like a "brush". Off unless you turn it on: `brush: true` or `brush: { height: 60, selection_span: 6h }`. Drag the window or its edges, drag or click elsewhere to pick a new one. `selection_span` is the window shown at start (`30min`, `6h`, `2d`, `1w`, or hours as a number); empty shows everything. `selection_start` is where that window sits: `end` (default, the latest part), `start`, `now` (from now and ahead, handy with future values), `until_now` (up to now) or `center` (now in the middle) |
 | `animate` | `true` | Entry animations |

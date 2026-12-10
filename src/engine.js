@@ -948,6 +948,37 @@ class NGChart {
       if (!pt || pt[1] == null) continue;
       items.push({ s, pt });
     }
+    // only values at the hovered time: snap to the data point nearest the pointer, and leave out entities
+    // with no point there (a step line holds its value, so it has one). tooltip_match: nearest = every
+    // entity's nearest point, as before 1.8.10.
+    if (!hoverBucket && items.length && String(o.tooltip_match || 'time').toLowerCase() !== 'nearest') {
+      const px = (it) => X(it.pt[0]);
+      let ref = null;
+      for (const it of items) {
+        if (it.s.type === 'bar' || it.s.curve === 'step') continue;
+        const dx = Math.abs(px(it) - this.pointer.x);
+        const dy = Math.abs(Y(axOf(it.s), it.pt[1]) - this.pointer.y);
+        if (!ref || dx < ref.dx - 0.5 || (Math.abs(dx - ref.dx) <= 0.5 && dy < ref.dy)) ref = { it, dx, dy };
+      }
+      if (ref) {
+        const rx = px(ref.it);
+        const rt = ref.it.pt[0];
+        const kept = [];
+        for (const it of items) {
+          if (it.s.type === 'bar' || it.s.curve === 'step' || it === ref.it) { kept.push(it); continue; }
+          // this entity's own point nearest the snapped time, if it is close enough to count as "at that time"
+          const pts = it.s.points;
+          const i = binarySearch(pts, rt);
+          const c = [pts[i], pts[i + 1]].filter((p) => p && p[1] != null && Math.abs(X(p[0]) - rx) <= 6)
+            .sort((p, q) => Math.abs(p[0] - rt) - Math.abs(q[0] - rt))[0];
+          if (c) kept.push({ s: it.s, pt: c });
+        }
+        items.length = 0;
+        items.push(...kept);
+        hx = rx;
+        headerT = ref.it.pt[0];
+      }
+    }
     if (!items.length) return;
     ctx.save();
     ctx.strokeStyle = rgba(T.text, 0.3);
