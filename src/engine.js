@@ -41,7 +41,16 @@ class NGChart {
     canvas.addEventListener('pointermove', (e) => this._onMove(e));
     canvas.addEventListener('pointerdown', (e) => this._onDown(e));
     canvas.addEventListener('pointerup', (e) => this._onUp(e));
-    canvas.addEventListener('pointerleave', () => { if (!this.drag && !this._bd && !this._touches.size) { this.pointer = null; this._setCursor(''); this.request(); } });
+    // a finger lifting also "leaves": the tooltip stays until a tap somewhere else
+    canvas.addEventListener('pointerleave', (e) => { if (e.pointerType === 'mouse' && !this.drag && !this._bd && !this._touches.size) { this.pointer = null; this._setCursor(''); this.request(); } });
+    const away = (e) => {
+      if (!this.pointer || !this.pointer.touch) return;
+      if (!this.canvas.isConnected) return;
+      if (e.composedPath && e.composedPath().includes(this.canvas)) return;
+      this.pointer = null;
+      this.request();
+    };
+    document.addEventListener('pointerdown', away, true);
     canvas.addEventListener('pointercancel', (e) => this._onCancel(e));
     canvas.addEventListener('dblclick', () => this.resetZoom());
     canvas.addEventListener('wheel', (e) => this._onWheel(e), { passive: false });
@@ -923,13 +932,17 @@ class NGChart {
         pt = s.points.find((p) => p[0] === hoverBucket[0]);
         if (!pt) continue;
       } else {
-        const i = binarySearch(s.points, hoverBucket ? hoverBucket[0] + (hoverBucket[1] - hoverBucket[0]) / 2 : hoverT);
-        if (s.curve === 'step' || hoverBucket) pt = s.points[i];
-        else {
-          const a = s.points[i];
-          const b = s.points[i + 1];
-          pt = !a ? b : !b ? a : hoverT - a[0] < b[0] - hoverT ? a : b;
-        }
+        const t = hoverBucket ? hoverBucket[0] + (hoverBucket[1] - hoverBucket[0]) / 2 : hoverT;
+        const pts = s.points;
+        // no value at this time: before the series starts, after it ends, or inside a gap
+        const slack = 4 * (x1 - x0) / plot.w;
+        if (!pts.length || t < pts[0][0] - slack || t > pts[pts.length - 1][0] + slack) continue;
+        const i = binarySearch(pts, t);
+        const a = pts[i];
+        const b = pts[i + 1];
+        if (a && a[1] == null && !(b && b[0] - t <= slack)) continue;
+        if (s.curve === 'step' || hoverBucket) pt = a || (b && b[0] - t <= slack ? b : null);
+        else pt = !a ? b : !b ? a : t - a[0] < b[0] - t ? a : b;
         if (!pt || pt[0] > x1) continue;
       }
       if (!pt || pt[1] == null) continue;
