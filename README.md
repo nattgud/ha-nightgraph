@@ -137,7 +137,7 @@ entities:
 | `span` | `rolling` | `rolling`, `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year`. Calendar periods start exactly at their start: `today` draws no values from yesterday |
 | `hours_to_show` | `24` | Window length when `span: rolling`: hours (`24`, `0.5`) or a duration (`10min`, `2h`, `3d`, `1w`). `0` together with `show_future` shows only what lies ahead, nothing from before now |
 | `show_future` | off | Reach past now to show future values, like forecasts and price lists. `auto` reaches as far as values exist. A duration such as `12h` or `2d` (or a number of hours) is a fixed time ahead. Works with every `span`. Sensors themselves still stop at now |
-| `compare` | off | Draw an earlier period on top of the one shown: `1d`, `7d`, `2w`, `1mo`, `1y`, `previous`, a date (`2026-12-01`), or a list of them. Can be set per entity. See [Comparing periods](#comparing-periods) |
+| `compare` | off | Draw an earlier period on top of the one shown: `1d`, `7d`, `2w`, `1mo`, `1y`, `previous`, a date (`2026-12-01`), an average (`avg last_month`, `avg 8w`), or a list of them. Can be set per entity. See [Comparing periods](#comparing-periods) |
 | `now_line` | `true` | Draw a dashed "now" line when `show_future` is on |
 | `source` | `history` | `history` or `statistics` |
 | `period` | `auto` | Bucket size for bars and statistics: `5minute`, `15minute`, `hour`, `day`, `week`, `month`, `year` |
@@ -221,6 +221,18 @@ entities:
 - `1d`, `7d`, `2w`, `1mo`, `1y`: that far back. Durations like `12h` work too.
 - `previous`: the period before the one shown, e.g. last week with `span: this_week`.
 - `2026-12-01`: that day, or the week, month or year it belongs to when the chart shows one.
+- `avg last_month` (or `last_week`, `last_year`): the average of that calendar period, see below.
+- `avg 30d`, `avg 8w`, `avg 6mo`, `avg 1y`: the average of that long before the period shown.
+
+**Averages** show what is usual at each time. The longer time is cut into pieces as long as the period shown, and those are averaged:
+
+| Chart shows | The average with `avg last_month` |
+| --- | --- |
+| `span: today` | Per hour over all days: 14:00 today against a usual 14:00 |
+| `span: this_week` | Per weekday and hour over all weeks: Tuesday 14:00 against a usual Tuesday 14:00 |
+| Daily bars with `span: this_week` | Per weekday: Tuesday's bar against a usual Tuesday |
+
+Averages always come from the long-term statistics, also when the chart shows history, so the sensor needs a `state_class`. They follow the chart's resolution, but are never finer than one hour. Meters drawn as bars are compared by usage, not by reading. Rolling windows work the same way: up to 24 hours are averaged per hour of the day, up to 7 days per weekday and hour.
 
 It works for line, area, bar and sparkline charts. Bars are drawn next to each other, and stacked bars get one stack per period. Home Assistant keeps about 10 days of history by default, so use `source: statistics` to look further back. Lists drawn as a series and `data_generator` can't be compared, since only their current content is known.
 

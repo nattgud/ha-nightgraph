@@ -497,7 +497,76 @@ class NightGraphCard extends HTMLElement {
     // lists and generated points only exist as they are now, not as they were then
     if (ec.hidden || ec.hide_in_graph || this._attrSeries(ec)) return [];
     const now = Date.now();
-    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now);
+    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now)
+      // averages come from the long-term statistics, which have no attributes
+      .filter((cmp) => !cmp.avg || (!ec.attribute && this._avgPlan(ec, range)));
+  }
+
+  /** How an average comparison is made for this entity: the cycle that repeats (the length of the period shown),
+   *  the size of each step and which statistic it uses. Null when the statistics have nothing comparable. */
+  _avgPlan(ec, range) {
+    const span = this._config.span;
+    const len = range[0] >= Date.now() - 1000 ? range[1] - range[0] : this._backMs(Date.now());
+    const cycle = this._fixedStart() && SPAN_UNIT[span] ? SPAN_UNIT[span] : len <= DAY ? 'day' : len <= 7 * DAY ? 'week' : len <= 31 * DAY ? 'month' : 'year';
+    const bar = this._seriesType(ec) === 'bar';
+    const stats = this._usesStats(ec);
+    const shown = this._bucketUnit(range);
+    if (bar && shown === 'year') return null;
+    let bucket = bar || stats ? shown : range[1] - range[0] > 35 * DAY ? 'day' : 'hour';
+    if (bucket === '5minute' || bucket === '15minute') bucket = 'hour';
+    if (bucket === 'year') bucket = 'month';
+    let field = 'mean';
+    if (stats) field = this._statType(ec);
+    else if (bar) {
+      const a = this._aggregate(ec);
+      if (a === 'sum' || a === 'count') return null;
+      field = { delta: 'change', min: 'min', max: 'max' }[a] || 'mean';
+    }
+    return { cycle, bucket, field, stats, bar, shown };
+  }
+
+  /** An entity's average over a longer time, laid out over the period shown. */
+  _averagePoints(ec, cmp, range) {
+    const plan = this._avgPlan(ec, range);
+    const res = (this._raw.compare || {})[cmp.key + '|' + (plan && plan.bucket)];
+    const rows = res && res.stats[ec.entity];
+    if (!rows || !rows.length) return [];
+    // meters have no mean: use their reading
+    const field = plan.field === 'mean' && !rows.some((r) => r.mean != null) ? 'state' : plan.field;
+    const cache = this._cmpCache || (this._cmpCache = new WeakMap());
+    const sig = [cmp.key, plan.cycle, plan.bucket, field, NG_LOC.key].join('|');
+    let hit = cache.get(rows);
+    if (!hit || hit.sig !== sig) {
+      // a week or month may stick out of the time asked for: it counts where most of it lies
+      const pts = statPoints(rows, field).filter((p) => { const mid = (p[0] + p[2]) / 2; return mid >= res.from && mid < res.to; });
+      hit = { sig, avg: cycleAverages(pts, plan.cycle, plan.bucket) };
+      cache.set(rows, hit);
+    }
+    const at = (t) => {
+      const v = hit.avg.get(cyclePhase(t, plan.cycle, plan.bucket));
+      return v === undefined ? null : v;
+    };
+    let pts;
+    if (plan.bar) {
+      // bars shorter than an hour: their share of the hour for amounts, else the hour's value
+      const part = field === 'change' ? Math.min(1, (UNIT_MS[plan.shown] || HOUR) / UNIT_MS[plan.bucket]) : 1;
+      const k = ['5minute', '15minute'].includes(plan.shown) ? part : 1;
+      pts = makeBuckets(range[0], range[1], plan.shown).map(([bs, be]) => { const v = at(bs); return [bs, v == null ? null : v * k, be]; });
+    } else {
+      // one step extra on each side, so the line reaches both edges
+      const first = addUnit(floorUnit(range[0], plan.bucket), plan.bucket, -1);
+      // against history an average sits in the middle of its step (a meter's reading at the end); statistics are drawn at the start
+      const f = plan.stats || (ec.curve || this._config.curve) === 'step' ? 0 : field === 'state' ? 1 : 0.5;
+      pts = makeBuckets(first, addUnit(range[1], plan.bucket), plan.bucket).map(([bs, be]) => [bs + (be - bs) * f, at(bs)]);
+    }
+    return pts.some((p) => p[1] != null) ? pts.map((p) => { const q = p.slice(); q[1] = this._transform(ec, p[1]); return q; }) : [];
+  }
+
+  /** How an entity is drawn in a time chart. */
+  _seriesType(ec) {
+    const t = this._config.chart_type;
+    if (this._kind() === 'sparkline') return ec.type === 'bar' ? 'bar' : 'area';
+    return ec.type || (t === 'bar' ? 'bar' : t === 'area' ? 'area' : 'line');
   }
 
   /** Fetch the comparison periods: {period key: {history, stats}}, with their original times.
@@ -506,13 +575,25 @@ class NightGraphCard extends HTMLElement {
     const groups = new Map();
     for (const ec of this._config.entities) {
       for (const cmp of this._compares(ec, range)) {
-        if (!groups.has(cmp.key)) groups.set(cmp.key, { cmp, ecs: [] });
-        groups.get(cmp.key).ecs.push(ec);
+        const bucket = cmp.avg ? this._avgPlan(ec, range).bucket : null;
+        const key = bucket ? `${cmp.key}|${bucket}` : cmp.key;
+        if (!groups.has(key)) groups.set(key, { cmp, key, bucket, ecs: [] });
+        groups.get(key).ecs.push(ec);
       }
     }
     const out = {};
-    await Promise.all([...groups.values()].map(async ({ cmp, ecs }) => {
+    await Promise.all([...groups.values()].map(async ({ cmp, key, bucket, ecs }) => {
       const now = Date.now();
+      if (cmp.avg) {
+        const avg = (out[key] = { stats: {}, from: cmp.from, to: cmp.to });
+        try {
+          avg.stats = (await fetchStatistics(this._hass, [...new Set(ecs.map((e) => e.entity))], cmp.from, cmp.to, bucket, ['mean', 'min', 'max', 'state', 'sum', 'change'])) || {};
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('nightgraph-card: compare:', err);
+        }
+        return;
+      }
       const rolling = !this._fixedStart();
       // a rolling window moves on until the next reload: fetch what it will need
       const ahead = rolling ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
@@ -716,7 +797,6 @@ class NightGraphCard extends HTMLElement {
       bucketMs: UNIT_MS[unit] || HOUR,
       bucketUnit: unit === '5minute' || unit === '15minute' || unit === 'hour' ? 'time' : unit === 'week' ? 'day' : unit,
     };
-    const defaultType = c.chart_type === 'bar' ? 'bar' : c.chart_type === 'area' ? 'area' : 'line';
     // a "now" marker, only when the chart shows future values
     if (c.now_line !== false && this._futureMs(now) > 0) model.nowLine = now;
 
@@ -737,7 +817,7 @@ class NightGraphCard extends HTMLElement {
         hidden: !!ec.hidden || !!ec.hide_in_graph || this._hiddenRuntime.has(String(i)),
         // shown in the header only: not drawn, not in the legend
         headerOnly: !!ec.hide_in_graph && !ec.hidden,
-        type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
+        type: this._seriesType(ec),
         axis: ec.axis || autoAxes[i] || 'left',
         curve: ec.curve || c.curve,
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
@@ -781,7 +861,7 @@ class NightGraphCard extends HTMLElement {
       this._compares(ec, range).forEach((cmp, j) => {
         const bar = s.type === 'bar';
         const type = bar ? 'bar' : 'line';
-        const points = this._comparePoints(ec, cmp, type, range, unit, now);
+        const points = cmp.avg ? this._averagePoints(ec, cmp, range) : this._comparePoints(ec, cmp, type, range, unit, now);
         if (!points.length) return;
         const id = `${i}~${cmp.key}`;
         model.series.push({

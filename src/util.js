@@ -190,6 +190,12 @@ function parseCompare(v, span, start, backMs, now) {
     let c = null;
     const t = (raw instanceof Date ? raw.toISOString() : String(raw == null ? '' : raw)).trim().toLowerCase();
     const date = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/);
+    const avg = t.match(/^(?:avg|average|mean)[\s_:]+(.+)$/);
+    if (avg) {
+      const a = averagePeriod(avg[1], start, now);
+      if (a && !out.some((o) => o.key === a.key)) out.push(a);
+      continue;
+    }
     const cm = t.match(/^-?(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
     if (t === 'true' || t === 'previous') {
       if (cal) c = { unit: cal, n: 1 };
@@ -218,6 +224,50 @@ function parseCompare(v, span, start, backMs, now) {
   return out;
 }
 
+/** "avg last_month", "avg 30d": the time to average over, as {avg, key, from, to, unit, n}. Null when unknown.
+ *  Counted periods end where the period shown starts, so that one is never part of its own average. */
+function averagePeriod(v, start, now) {
+  const cal = v.trim().match(/^last[\s_]+(week|month|year)$/);
+  if (cal) {
+    const to = floorUnit(now, cal[1]);
+    return { avg: true, key: `avg:last_${cal[1]}`, from: addUnit(to, cal[1], -1), to, unit: cal[1], n: 0 };
+  }
+  const m = v.trim().match(/^(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
+  if (!m || !(+m[1] > 0)) return null;
+  const unit = { d: 'day', w: 'week', m: 'month', y: 'year' }[m[2][0]];
+  const to = startOfDay(start);
+  return { avg: true, key: `avg:${+m[1]}${unit}`, from: addUnit(to, unit, -m[1]), to, unit, n: +m[1] };
+}
+
+/** Where in its cycle (a day, week, month or year) a bucket lies: the buckets with the same answer are averaged. */
+function cyclePhase(t, cycle, bucket) {
+  const p = wallParts(t);
+  const h = bucket === 'hour' ? p.h : '';
+  if (bucket === 'month') return cycle === 'year' ? `${p.mo}` : '';
+  if (bucket === 'week') {
+    if (cycle === 'month') return `${Math.floor((p.d - 1) / 7)}`;
+    return cycle === 'year' ? `${Math.floor((Date.UTC(p.y, p.mo, p.d) - Date.UTC(p.y, 0, 1)) / (7 * DAY))}` : '';
+  }
+  if (cycle === 'week') return `${p.wd}|${h}`;
+  if (cycle === 'month') return `${p.d}|${h}`;
+  if (cycle === 'year') return `${p.mo}|${p.d}|${h}`;
+  return `${h}`;
+}
+
+/** Average points per phase of the cycle: Map(phase -> mean). */
+function cycleAverages(pts, cycle, bucket) {
+  const acc = new Map();
+  for (const p of pts) {
+    if (p[1] == null || !isFinite(p[1])) continue;
+    const k = cyclePhase(p[0], cycle, bucket);
+    const a = acc.get(k);
+    if (a) { a[0] += p[1]; a[1]++; } else acc.set(k, [p[1], 1]);
+  }
+  return new Map([...acc].map(([k, [sum, n]]) => [k, sum / n]));
+}
+
+const AVG_WORD = { en: 'avg', sv: 'medel', nb: 'snitt', nn: 'snitt', no: 'snitt', da: 'gns.', de: 'Ø', nl: 'gem.', fr: 'moy.', es: 'media', it: 'media', pt: 'média', fi: 'ka.' };
+
 /** Move a time n units ahead (dir 1) or back (dir -1), by the clock on the wall: 14:00 stays 14:00. */
 function compareShift(cmp, t, dir = 1) {
   return cmp.unit === 'ms' ? t + dir * cmp.n : addUnit(t, cmp.unit, dir * cmp.n);
@@ -225,6 +275,12 @@ function compareShift(cmp, t, dir = 1) {
 
 /** "yesterday", "7 days ago", "last month" or a date, in the user's language. */
 function compareLabel(cmp, span, locale) {
+  if (cmp.avg) {
+    const word = AVG_WORD[String(locale).slice(0, 2).toLowerCase()] || 'ø';
+    if (!cmp.n) return `${word} ${compareLabel({ unit: cmp.unit, n: 1 }, '', locale)}`;
+    const o = { style: 'unit', unit: cmp.unit, unitDisplay: 'long' };
+    try { return `${word} ${new Intl.NumberFormat(locale, o).format(cmp.n)}`; } catch (e) { return `${word} ${new Intl.NumberFormat('en', o).format(cmp.n)}`; }
+  }
   if (cmp.date) return dateFormat(locale, { day: 'numeric', month: 'short', year: 'numeric' }).format(cmp.date);
   let { unit, n } = cmp;
   if (unit === 'ms') [unit, n] = n % HOUR === 0 ? ['hour', n / HOUR] : n >= MIN ? ['minute', Math.round(n / MIN)] : ['second', Math.round(n / 1000)];

@@ -1,7 +1,7 @@
-/*! NightGraph v1.9.0 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.9.1 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.9.0';
+const NG_VERSION = '1.9.1';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -195,6 +195,12 @@ function parseCompare(v, span, start, backMs, now) {
     let c = null;
     const t = (raw instanceof Date ? raw.toISOString() : String(raw == null ? '' : raw)).trim().toLowerCase();
     const date = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/);
+    const avg = t.match(/^(?:avg|average|mean)[\s_:]+(.+)$/);
+    if (avg) {
+      const a = averagePeriod(avg[1], start, now);
+      if (a && !out.some((o) => o.key === a.key)) out.push(a);
+      continue;
+    }
     const cm = t.match(/^-?(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
     if (t === 'true' || t === 'previous') {
       if (cal) c = { unit: cal, n: 1 };
@@ -223,6 +229,50 @@ function parseCompare(v, span, start, backMs, now) {
   return out;
 }
 
+/** "avg last_month", "avg 30d": the time to average over, as {avg, key, from, to, unit, n}. Null when unknown.
+ *  Counted periods end where the period shown starts, so that one is never part of its own average. */
+function averagePeriod(v, start, now) {
+  const cal = v.trim().match(/^last[\s_]+(week|month|year)$/);
+  if (cal) {
+    const to = floorUnit(now, cal[1]);
+    return { avg: true, key: `avg:last_${cal[1]}`, from: addUnit(to, cal[1], -1), to, unit: cal[1], n: 0 };
+  }
+  const m = v.trim().match(/^(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
+  if (!m || !(+m[1] > 0)) return null;
+  const unit = { d: 'day', w: 'week', m: 'month', y: 'year' }[m[2][0]];
+  const to = startOfDay(start);
+  return { avg: true, key: `avg:${+m[1]}${unit}`, from: addUnit(to, unit, -m[1]), to, unit, n: +m[1] };
+}
+
+/** Where in its cycle (a day, week, month or year) a bucket lies: the buckets with the same answer are averaged. */
+function cyclePhase(t, cycle, bucket) {
+  const p = wallParts(t);
+  const h = bucket === 'hour' ? p.h : '';
+  if (bucket === 'month') return cycle === 'year' ? `${p.mo}` : '';
+  if (bucket === 'week') {
+    if (cycle === 'month') return `${Math.floor((p.d - 1) / 7)}`;
+    return cycle === 'year' ? `${Math.floor((Date.UTC(p.y, p.mo, p.d) - Date.UTC(p.y, 0, 1)) / (7 * DAY))}` : '';
+  }
+  if (cycle === 'week') return `${p.wd}|${h}`;
+  if (cycle === 'month') return `${p.d}|${h}`;
+  if (cycle === 'year') return `${p.mo}|${p.d}|${h}`;
+  return `${h}`;
+}
+
+/** Average points per phase of the cycle: Map(phase -> mean). */
+function cycleAverages(pts, cycle, bucket) {
+  const acc = new Map();
+  for (const p of pts) {
+    if (p[1] == null || !isFinite(p[1])) continue;
+    const k = cyclePhase(p[0], cycle, bucket);
+    const a = acc.get(k);
+    if (a) { a[0] += p[1]; a[1]++; } else acc.set(k, [p[1], 1]);
+  }
+  return new Map([...acc].map(([k, [sum, n]]) => [k, sum / n]));
+}
+
+const AVG_WORD = { en: 'avg', sv: 'medel', nb: 'snitt', nn: 'snitt', no: 'snitt', da: 'gns.', de: 'Ø', nl: 'gem.', fr: 'moy.', es: 'media', it: 'media', pt: 'média', fi: 'ka.' };
+
 /** Move a time n units ahead (dir 1) or back (dir -1), by the clock on the wall: 14:00 stays 14:00. */
 function compareShift(cmp, t, dir = 1) {
   return cmp.unit === 'ms' ? t + dir * cmp.n : addUnit(t, cmp.unit, dir * cmp.n);
@@ -230,6 +280,12 @@ function compareShift(cmp, t, dir = 1) {
 
 /** "yesterday", "7 days ago", "last month" or a date, in the user's language. */
 function compareLabel(cmp, span, locale) {
+  if (cmp.avg) {
+    const word = AVG_WORD[String(locale).slice(0, 2).toLowerCase()] || 'ø';
+    if (!cmp.n) return `${word} ${compareLabel({ unit: cmp.unit, n: 1 }, '', locale)}`;
+    const o = { style: 'unit', unit: cmp.unit, unitDisplay: 'long' };
+    try { return `${word} ${new Intl.NumberFormat(locale, o).format(cmp.n)}`; } catch (e) { return `${word} ${new Intl.NumberFormat('en', o).format(cmp.n)}`; }
+  }
   if (cmp.date) return dateFormat(locale, { day: 'numeric', month: 'short', year: 'numeric' }).format(cmp.date);
   let { unit, n } = cmp;
   if (unit === 'ms') [unit, n] = n % HOUR === 0 ? ['hour', n / HOUR] : n >= MIN ? ['minute', Math.round(n / MIN)] : ['second', Math.round(n / 1000)];
@@ -3657,7 +3713,76 @@ class NightGraphCard extends HTMLElement {
     // lists and generated points only exist as they are now, not as they were then
     if (ec.hidden || ec.hide_in_graph || this._attrSeries(ec)) return [];
     const now = Date.now();
-    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now);
+    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now)
+      // averages come from the long-term statistics, which have no attributes
+      .filter((cmp) => !cmp.avg || (!ec.attribute && this._avgPlan(ec, range)));
+  }
+
+  /** How an average comparison is made for this entity: the cycle that repeats (the length of the period shown),
+   *  the size of each step and which statistic it uses. Null when the statistics have nothing comparable. */
+  _avgPlan(ec, range) {
+    const span = this._config.span;
+    const len = range[0] >= Date.now() - 1000 ? range[1] - range[0] : this._backMs(Date.now());
+    const cycle = this._fixedStart() && SPAN_UNIT[span] ? SPAN_UNIT[span] : len <= DAY ? 'day' : len <= 7 * DAY ? 'week' : len <= 31 * DAY ? 'month' : 'year';
+    const bar = this._seriesType(ec) === 'bar';
+    const stats = this._usesStats(ec);
+    const shown = this._bucketUnit(range);
+    if (bar && shown === 'year') return null;
+    let bucket = bar || stats ? shown : range[1] - range[0] > 35 * DAY ? 'day' : 'hour';
+    if (bucket === '5minute' || bucket === '15minute') bucket = 'hour';
+    if (bucket === 'year') bucket = 'month';
+    let field = 'mean';
+    if (stats) field = this._statType(ec);
+    else if (bar) {
+      const a = this._aggregate(ec);
+      if (a === 'sum' || a === 'count') return null;
+      field = { delta: 'change', min: 'min', max: 'max' }[a] || 'mean';
+    }
+    return { cycle, bucket, field, stats, bar, shown };
+  }
+
+  /** An entity's average over a longer time, laid out over the period shown. */
+  _averagePoints(ec, cmp, range) {
+    const plan = this._avgPlan(ec, range);
+    const res = (this._raw.compare || {})[cmp.key + '|' + (plan && plan.bucket)];
+    const rows = res && res.stats[ec.entity];
+    if (!rows || !rows.length) return [];
+    // meters have no mean: use their reading
+    const field = plan.field === 'mean' && !rows.some((r) => r.mean != null) ? 'state' : plan.field;
+    const cache = this._cmpCache || (this._cmpCache = new WeakMap());
+    const sig = [cmp.key, plan.cycle, plan.bucket, field, NG_LOC.key].join('|');
+    let hit = cache.get(rows);
+    if (!hit || hit.sig !== sig) {
+      // a week or month may stick out of the time asked for: it counts where most of it lies
+      const pts = statPoints(rows, field).filter((p) => { const mid = (p[0] + p[2]) / 2; return mid >= res.from && mid < res.to; });
+      hit = { sig, avg: cycleAverages(pts, plan.cycle, plan.bucket) };
+      cache.set(rows, hit);
+    }
+    const at = (t) => {
+      const v = hit.avg.get(cyclePhase(t, plan.cycle, plan.bucket));
+      return v === undefined ? null : v;
+    };
+    let pts;
+    if (plan.bar) {
+      // bars shorter than an hour: their share of the hour for amounts, else the hour's value
+      const part = field === 'change' ? Math.min(1, (UNIT_MS[plan.shown] || HOUR) / UNIT_MS[plan.bucket]) : 1;
+      const k = ['5minute', '15minute'].includes(plan.shown) ? part : 1;
+      pts = makeBuckets(range[0], range[1], plan.shown).map(([bs, be]) => { const v = at(bs); return [bs, v == null ? null : v * k, be]; });
+    } else {
+      // one step extra on each side, so the line reaches both edges
+      const first = addUnit(floorUnit(range[0], plan.bucket), plan.bucket, -1);
+      // against history an average sits in the middle of its step (a meter's reading at the end); statistics are drawn at the start
+      const f = plan.stats || (ec.curve || this._config.curve) === 'step' ? 0 : field === 'state' ? 1 : 0.5;
+      pts = makeBuckets(first, addUnit(range[1], plan.bucket), plan.bucket).map(([bs, be]) => [bs + (be - bs) * f, at(bs)]);
+    }
+    return pts.some((p) => p[1] != null) ? pts.map((p) => { const q = p.slice(); q[1] = this._transform(ec, p[1]); return q; }) : [];
+  }
+
+  /** How an entity is drawn in a time chart. */
+  _seriesType(ec) {
+    const t = this._config.chart_type;
+    if (this._kind() === 'sparkline') return ec.type === 'bar' ? 'bar' : 'area';
+    return ec.type || (t === 'bar' ? 'bar' : t === 'area' ? 'area' : 'line');
   }
 
   /** Fetch the comparison periods: {period key: {history, stats}}, with their original times.
@@ -3666,13 +3791,25 @@ class NightGraphCard extends HTMLElement {
     const groups = new Map();
     for (const ec of this._config.entities) {
       for (const cmp of this._compares(ec, range)) {
-        if (!groups.has(cmp.key)) groups.set(cmp.key, { cmp, ecs: [] });
-        groups.get(cmp.key).ecs.push(ec);
+        const bucket = cmp.avg ? this._avgPlan(ec, range).bucket : null;
+        const key = bucket ? `${cmp.key}|${bucket}` : cmp.key;
+        if (!groups.has(key)) groups.set(key, { cmp, key, bucket, ecs: [] });
+        groups.get(key).ecs.push(ec);
       }
     }
     const out = {};
-    await Promise.all([...groups.values()].map(async ({ cmp, ecs }) => {
+    await Promise.all([...groups.values()].map(async ({ cmp, key, bucket, ecs }) => {
       const now = Date.now();
+      if (cmp.avg) {
+        const avg = (out[key] = { stats: {}, from: cmp.from, to: cmp.to });
+        try {
+          avg.stats = (await fetchStatistics(this._hass, [...new Set(ecs.map((e) => e.entity))], cmp.from, cmp.to, bucket, ['mean', 'min', 'max', 'state', 'sum', 'change'])) || {};
+        } catch (err) {
+          // eslint-disable-next-line no-console
+          console.warn('nightgraph-card: compare:', err);
+        }
+        return;
+      }
       const rolling = !this._fixedStart();
       // a rolling window moves on until the next reload: fetch what it will need
       const ahead = rolling ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
@@ -3876,7 +4013,6 @@ class NightGraphCard extends HTMLElement {
       bucketMs: UNIT_MS[unit] || HOUR,
       bucketUnit: unit === '5minute' || unit === '15minute' || unit === 'hour' ? 'time' : unit === 'week' ? 'day' : unit,
     };
-    const defaultType = c.chart_type === 'bar' ? 'bar' : c.chart_type === 'area' ? 'area' : 'line';
     // a "now" marker, only when the chart shows future values
     if (c.now_line !== false && this._futureMs(now) > 0) model.nowLine = now;
 
@@ -3897,7 +4033,7 @@ class NightGraphCard extends HTMLElement {
         hidden: !!ec.hidden || !!ec.hide_in_graph || this._hiddenRuntime.has(String(i)),
         // shown in the header only: not drawn, not in the legend
         headerOnly: !!ec.hide_in_graph && !ec.hidden,
-        type: kind === 'sparkline' ? (ec.type === 'bar' ? 'bar' : 'area') : (ec.type || defaultType),
+        type: this._seriesType(ec),
         axis: ec.axis || autoAxes[i] || 'left',
         curve: ec.curve || c.curve,
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
@@ -3941,7 +4077,7 @@ class NightGraphCard extends HTMLElement {
       this._compares(ec, range).forEach((cmp, j) => {
         const bar = s.type === 'bar';
         const type = bar ? 'bar' : 'line';
-        const points = this._comparePoints(ec, cmp, type, range, unit, now);
+        const points = cmp.avg ? this._averagePoints(ec, cmp, range) : this._comparePoints(ec, cmp, type, range, unit, now);
         if (!points.length) return;
         const id = `${i}~${cmp.key}`;
         model.series.push({
@@ -4781,9 +4917,9 @@ class NightGraphCardEditor extends HTMLElement {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
       }
       if (time) {
-        html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, 2026-12-01', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. Further back than the history is kept needs statistics as the data source.' }]);
+        html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, avg last_month', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. avg last_month or avg 8w: the usual value at each time, from the long-term statistics. Further back than the history is kept needs statistics as the data source.' }]);
         const cur = Array.isArray(this._c.compare) ? this._c.compare.join(', ') : String(this._c.compare ?? '');
-        html += `<div class="chips">${[['', 'Off'], ['previous', 'Previous period'], ['1d', 'Day before'], ['7d', 'Week before'], ['1y', 'Year before']].map(([v, l]) => `<button class="chip${v === cur ? ' on' : ''}" data-act="set" data-p="compare" data-v="${v}">${l}</button>`).join('')}</div>`;
+        html += `<div class="chips">${[['', 'Off'], ['previous', 'Previous period'], ['1d', 'Day before'], ['7d', 'Week before'], ['1y', 'Year before'], ['avg last_month', 'Average last month'], ['avg 8w', 'Average 8 weeks']].map(([v, l]) => `<button class="chip${v === cur ? ' on' : ''}" data-act="set" data-p="compare" data-v="${v}">${l}</button>`).join('')}</div>`;
       }
       html += this._fields([
         ...(() => {
@@ -4892,7 +5028,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('multiply'), l: 'Multiply by', t: 'number', ph: '1' },
           { p: P('offset'), l: 'Add offset', t: 'number', ph: '0' },
           { p: P('invert'), l: 'Invert sign', t: 'bool' },
-          { p: P('compare'), l: 'Compare with', t: 'text', ph: 'Same as chart', h: 'E.g. 1d, 7d, previous. off: not this entity.', if: () => time && !ec.data_generator },
+          { p: P('compare'), l: 'Compare with', t: 'text', ph: 'Same as chart', h: 'E.g. 1d, 7d, previous, avg last_month. off: not this entity.', if: () => time && !ec.data_generator },
           { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
           { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
         ]);
