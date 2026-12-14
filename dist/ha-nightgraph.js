@@ -1,7 +1,7 @@
-/*! NightGraph v1.9.2 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.9.3 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.9.2';
+const NG_VERSION = '1.9.3';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -3603,6 +3603,8 @@ class NightGraphCard extends HTMLElement {
   _aggregate(ec) {
     const a = ec.aggregate || this._config.aggregate;
     if (a && a !== 'auto') return a;
+    // a list holds one value per interval, not a meter reading, whatever the sensor itself is
+    if (this._attrSeries(ec)) return 'mean';
     const st = this._hass && this._hass.states[ec.entity];
     const sc = st && st.attributes.state_class;
     if (sc === 'total_increasing' || sc === 'total') return 'delta';

@@ -387,6 +387,8 @@ class NightGraphCard extends HTMLElement {
   _aggregate(ec) {
     const a = ec.aggregate || this._config.aggregate;
     if (a && a !== 'auto') return a;
+    // a list holds one value per interval, not a meter reading, whatever the sensor itself is
+    if (this._attrSeries(ec)) return 'mean';
     const st = this._hass && this._hass.states[ec.entity];
     const sc = st && st.attributes.state_class;
     if (sc === 'total_increasing' || sc === 'total') return 'delta';

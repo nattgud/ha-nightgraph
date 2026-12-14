@@ -142,7 +142,7 @@ entities:
 | `source` | `history` | `history` or `statistics` |
 | `period` | `auto` | Bucket size for bars and statistics: `5minute`, `15minute`, `hour`, `day`, `week`, `month`, `year` |
 | `stat_type` | `auto` | `mean`, `min`, `max`, `change`, `sum`, `state`. `auto` uses `change` for meters and `mean` for everything else |
-| `aggregate` | `auto` | How history is grouped into bars or heatmap cells: `mean`, `min`, `max`, `median`, `first`, `last`, `sum`, `delta`, `count`. `auto` uses `delta` for counters and `mean` for everything else |
+| `aggregate` | `auto` | How history is grouped into bars or heatmap cells: `mean`, `min`, `max`, `median`, `first`, `last`, `sum`, `delta`, `count`. `auto` uses `delta` for counters and `mean` for everything else, also for lists drawn as a series |
 | `stacked` | `false` | Stack bars |
 | `height` | `200` | Chart height in px |
 | `refresh_interval` | auto | Seconds between full reloads (live states are added in between) |
