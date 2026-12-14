@@ -63,8 +63,11 @@ const GEN = {
   'binary_sensor.door': (t) => (Math.sin(t / 4e6) > 0.85 ? 'on' : 'off'),
   'sensor.battery': (t) => 64,
   'sensor.price_slots': (t) => 1.2,
+  'sensor.nordpool': (t) => priceAt(t),
   'sensor.energy_heating': null, 'sensor.energy_ev': null, 'sensor.energy_house': null,
 };
+// new price each quarter; the sensor follows 3 seconds later
+function priceAt(t, exact) { const q = Math.floor((t - (exact ? 0 : 3000)) / 9e5) * 9e5; const d = new Date(q); const h = d.getHours() + d.getMinutes() / 60; return Math.round((1.6 + 1.2 * Math.sin((h - 5) / 12 * Math.PI) + 0.5 * Math.sin(q / 864e5 * 2.1) + 0.15 * Math.sin(q / 9e5)) * 1000) / 1000; }
 const ENERGY_RATE = { 'sensor.energy_heating': 1.1, 'sensor.energy_ev': 0.7, 'sensor.energy_house': 0.45 };
 function energyAt(id, t) { // cumulative kWh
   const r = ENERGY_RATE[id]; const hours = (t - Date.UTC(2026, 0, 1)) / H;
@@ -73,17 +76,24 @@ function energyAt(id, t) { // cumulative kWh
 const META = {
   'sensor.temp_living': ['Living room', '°C'], 'sensor.temp_outdoor': ['Outdoor', '°C'], 'sensor.humidity': ['Humidity', '%'],
   'sensor.power': ['House power', 'W'], 'sensor.solar_power': ['Solar', 'W'], 'sensor.cpu': ['CPU load', '%'], 'sensor.co2': ['CO₂', 'ppm'],
-  'binary_sensor.door': ['Front door', ''], 'sensor.battery': ['Phone battery', '%'], 'sensor.price_slots': ['Price per quarter', 'kr/kWh'],
+  'binary_sensor.door': ['Front door', ''], 'sensor.battery': ['Phone battery', '%'], 'sensor.price_slots': ['Price per quarter', 'kr/kWh'], 'sensor.nordpool': ['Nord Pool', 'SEK/kWh'],
   'sensor.energy_heating': ['Heating energy', 'kWh'], 'sensor.energy_ev': ['EV charger', 'kWh'], 'sensor.energy_house': ['Household', 'kWh'],
 };
 function valueAt(id, t) { return GEN[id] ? GEN[id](t) : energyAt(id, t); }
 function fmt(v) { return typeof v === 'number' ? (Math.round(v * 100) / 100).toString() : v; }
+function fmt3(v) { return String(v); }
 function makeState(id, t) {
   const [name, unit] = META[id];
   const attrs = { friendly_name: name };
   if (unit) attrs.unit_of_measurement = unit;
   if (ENERGY_RATE[id]) attrs.state_class = 'total_increasing';
   else if (unit) attrs.state_class = 'measurement';
+  if (id === 'sensor.nordpool') {
+    attrs.state_class = 'total';
+    const day = (n) => { const d = new Date(t); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + n); return d.getTime(); };
+    const list = (n) => { const o = []; for (let q = day(n); q < day(n + 1); q += 9e5) o.push({ start: new Date(q).toISOString(), end: new Date(q + 9e5).toISOString(), value: priceAt(q, true) }); return o; };
+    attrs.raw_today = list(0); attrs.raw_tomorrow = list(1);
+  }
   if (id === 'sensor.temp_living') attrs.target_temp = 21.5;
   if (id === 'sensor.price_slots') {
     // like a real sensor: one attribute per quarter hour, named by the hour ("t13.75" = 13:45)
@@ -103,13 +113,21 @@ function makeState(id, t) {
     attrs.wind = '12,5 m/s';
     attrs.raining = false;
   }
-  return { entity_id: id, state: fmt(valueAt(id, t)), attributes: attrs, last_updated: new Date(t).toISOString(), last_changed: new Date(t).toISOString() };
+  return { entity_id: id, state: id === 'sensor.nordpool' ? fmt3(priceAt(t)) : fmt(valueAt(id, t)), attributes: attrs, last_updated: new Date(t).toISOString(), last_changed: new Date(t).toISOString() };
 }
 
 function history(msg) {
   const start = Date.parse(msg.start_time); const end = Date.parse(msg.end_time);
   const out = {};
   for (const id of msg.entity_ids) {
+    if (id === 'sensor.nordpool') { // kept for 10 days, without the lists
+      const keep = Date.now() - 10 * 864e5; out[id] = [];
+      if (end < keep) continue;
+      const from = Math.max(start, keep);
+      out[id].push({ s: fmt3(priceAt(from)), lu: from / 1000 });
+      for (let q = Math.ceil(from / 9e5) * 9e5 + 3000; q <= end; q += 9e5) out[id].push({ s: fmt3(priceAt(q)), lu: q / 1000 });
+      continue;
+    }
     const r = rnd(id.length * 977 + 13);
     const rows = [];
     const step = (end - start) > 20 * 864e5 ? 30 * 60e3 : 5 * 60e3;
@@ -146,7 +164,8 @@ function statistics(msg) {
     const rows = [];
     for (let t = floorPeriod(start, msg.period); t < end; t = addPeriod(t, msg.period)) {
       const te = addPeriod(t, msg.period);
-      if (ENERGY_RATE[id]) {
+      if (id === 'sensor.nordpool') rows.push({ start: t, end: te, state: priceAt(te - 1), sum: 0, change: 0 });
+      else if (ENERGY_RATE[id]) {
         const a = energyAt(id, t); const b = energyAt(id, Math.min(te, Date.now()));
         rows.push({ start: t, end: te, sum: b - 1000, state: b, change: b - a });
       } else {
@@ -211,6 +230,7 @@ const CONFIGS = [
   { title: "Compare: hourly bars, one entity only", chart_type: "bar", span: "today", period: "hour", compare: "1d", entities: ["sensor.power", { entity: "sensor.solar_power", compare: false }] },
   { title: "Compare: this week with the average of last month", chart_type: "line", span: "this_week", compare: "avg last_month", entities: ["sensor.temp_outdoor"] },
   { title: "Compare: daily bars with the usual weekday", chart_type: "bar", span: "this_week", period: "day", compare: "avg 8w", entities: ["sensor.energy_heating"] },
+  { title: 'Compare: price lists with a week ago', chart_type: 'line', curve: 'step', span: 'today', show_future: 'auto', compare: '7d', entities: [{ entity: 'sensor.nordpool', attribute: 'raw_today', attribute_list: 'custom', offset: 0.161, color: '#ffffff', name: 'Nu', unit: 'SEK/kWh' }, { entity: 'sensor.nordpool', attribute: 'raw_tomorrow', attribute_list: 'custom', offset: 0.161, color: '#9aedfe', hide_state: true, name: 'Imorgon' }], color_by_threshold: true, thresholds: [{ value: 3, color: '#ded24f' }, { value: 1.5, color: '#00fa04', direction: 'below' }] },
   { title: 'Pie (current power)', chart_type: 'pie', entities: ['sensor.power', 'sensor.solar_power'] },
   { title: 'Outdoor °C — 1 year weekly', chart_type: 'line', source: 'statistics', hours_to_show: 8760, period: 'week', entities: [{ entity: 'sensor.temp_outdoor', stat_type: 'max', name: 'Max' }, { entity: 'sensor.temp_outdoor', stat_type: 'mean', name: 'Mean' }, { entity: 'sensor.temp_outdoor', stat_type: 'min', name: 'Min' }] },
   { title: 'Living room target (attribute)', chart_type: 'line', hours_to_show: 6, entities: ['sensor.temp_living', { entity: 'sensor.temp_living', attribute: 'target_temp', name: 'Target', curve: 'step' }] },

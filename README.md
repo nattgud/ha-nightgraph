@@ -234,7 +234,9 @@ entities:
 
 Averages always come from the long-term statistics, also when the chart shows history, so the sensor needs a `state_class`. They follow the chart's resolution, but are never finer than one hour. Meters drawn as bars are compared by usage, not by reading. Rolling windows work the same way: up to 24 hours are averaged per hour of the day, up to 7 days per weekday and hour.
 
-It works for line, area, bar and sparkline charts. Bars are drawn next to each other, and stacked bars get one stack per period. Home Assistant keeps about 10 days of history by default, so use `source: statistics` to look further back. Lists drawn as a series and `data_generator` can't be compared, since only their current content is known.
+It works for line, area, bar and sparkline charts. Bars are drawn next to each other, and stacked bars get one stack per period. Home Assistant keeps about 10 days of history by default. Further back, the hourly long-term statistics are used, for sensors that have them.
+
+**Lists and `data_generator`** only hold their current content, so the comparison uses what the sensor itself was at the time. That works when the sensor's own value is the list's value right now, like a Nord Pool sensor that shows the current price and has today's prices in `raw_today`. `multiply`, `offset` and `invert` apply to the comparison too. With `raw_today` and `raw_tomorrow` as two entities, the comparison follows the first and covers both days. A list that holds something else than the sensor's value has nothing to be compared with.
 
 ### Attributes
 

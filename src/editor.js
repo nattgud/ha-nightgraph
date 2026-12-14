@@ -549,7 +549,7 @@ class NightGraphCardEditor extends HTMLElement {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
       }
       if (time) {
-        html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, avg last_month', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. avg last_month or avg 8w: the usual value at each time, from the long-term statistics. Further back than the history is kept needs statistics as the data source.' }]);
+        html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, avg last_month', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. avg last_month or avg 8w: the usual value at each time, from the long-term statistics. Lists (like a price list) are compared when the sensor\'s own value is the list\'s value now.' }]);
         const cur = Array.isArray(this._c.compare) ? this._c.compare.join(', ') : String(this._c.compare ?? '');
         html += `<div class="chips">${[['', 'Off'], ['previous', 'Previous period'], ['1d', 'Day before'], ['7d', 'Week before'], ['1y', 'Year before'], ['avg last_month', 'Average last month'], ['avg 8w', 'Average 8 weeks']].map(([v, l]) => `<button class="chip${v === cur ? ' on' : ''}" data-act="set" data-p="compare" data-v="${v}">${l}</button>`).join('')}</div>`;
       }
@@ -660,7 +660,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('multiply'), l: 'Multiply by', t: 'number', ph: '1' },
           { p: P('offset'), l: 'Add offset', t: 'number', ph: '0' },
           { p: P('invert'), l: 'Invert sign', t: 'bool' },
-          { p: P('compare'), l: 'Compare with', t: 'text', ph: 'Same as chart', h: 'E.g. 1d, 7d, previous, avg last_month. off: not this entity.', if: () => time && !ec.data_generator },
+          { p: P('compare'), l: 'Compare with', t: 'text', ph: 'Same as chart', h: 'E.g. 1d, 7d, previous, avg last_month. off: not this entity.', if: () => time },
           { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
           { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
         ]);

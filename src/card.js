@@ -207,6 +207,7 @@ class NightGraphCard extends HTMLElement {
     this._brushInit = false;
     this._config = c;
     this._hiddenRuntime.clear();
+    this._listOk = new Set();
     this._animateNext = true;
     this.chart.zoom = null;
     this.$.reset.hidden = true;
@@ -494,12 +495,53 @@ class NightGraphCard extends HTMLElement {
     const c = this._config;
     const v = ec.compare !== undefined && ec.compare !== '' ? ec.compare : c.compare;
     if (v == null || v === false || v === '' || !['time', 'sparkline'].includes(this._kind())) return [];
-    // lists and generated points only exist as they are now, not as they were then
-    if (ec.hidden || ec.hide_in_graph || this._attrSeries(ec)) return [];
+    if (ec.hidden || ec.hide_in_graph) return [];
+    // a list only holds today's values: compare with what the sensor itself was then, when that is the same thing
+    const list = this._attrSeries(ec);
+    if (list && !this._listIsState(ec)) return [];
     const now = Date.now();
     return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now)
       // averages come from the long-term statistics, which have no attributes
-      .filter((cmp) => !cmp.avg || (!ec.attribute && this._avgPlan(ec, range)));
+      .filter((cmp) => !cmp.avg || ((list || !ec.attribute) && this._avgPlan(ec, range)));
+  }
+
+  /** Is the sensor's own value the list's value right now (a price list on a sensor that shows the current price)?
+   *  Then its history holds what the list held earlier. Remembered once seen: the two may change some seconds apart. */
+  _listIsState(ec) {
+    const key = histKey(ec);
+    if (this._listOk.has(key)) return true;
+    const st = this._hass && this._hass.states[ec.entity];
+    const state = st ? toNumber(st.state) : null;
+    if (state == null) return false;
+    const pts = this._attrSeriesPoints(ec);
+    const now = Date.now();
+    const i = binarySearch(pts, now);
+    if (i < 0 || pts[i][1] == null) return false;
+    const step = i + 1 < pts.length ? pts[i + 1][0] - pts[i][0] : i > 0 ? pts[i][0] - pts[i - 1][0] : HOUR;
+    if (now >= pts[i][0] + step) return false; // the list ended before now
+    // two zeros say nothing (a solar forecast at night)
+    const ok = !(state === 0 && pts[i][1] === 0) && Math.abs(pts[i][1] - state) <= Math.max(0.0101, Math.abs(state) * 0.01);
+    if (ok) this._listOk.add(key);
+    return ok;
+  }
+
+  /** History for a comparison, from the hourly statistics where the history no longer reaches. */
+  async _comparePast(ec, rows, start, end) {
+    const list = this._attrSeries(ec);
+    let pts = this._historyPoints(list ? { entity: ec.entity } : ec, rows);
+    if (list) {
+      // the sensor changes a moment after the list's time: put its values back on the minute
+      const m = new Map();
+      for (const p of pts) m.set(Math.floor(p[0] / MIN) * MIN, p[1]);
+      pts = [...m];
+    }
+    const until = pts.length ? pts[0][0] : end;
+    if (until - start < 2 * HOUR || (ec.attribute && !list)) return pts;
+    const res = await fetchStatistics(this._hass, [ec.entity], start, until, 'hour', ['mean', 'state']);
+    const stat = (res && res[ec.entity]) || [];
+    const mean = stat.some((r) => r.mean != null);
+    const at = list || (ec.curve || this._config.curve) === 'step' ? 0 : mean ? 0.5 : 1;
+    return statPoints(stat, mean ? 'mean' : 'state').map((p) => [p[0] + (p[2] - p[0]) * at, p[1]]).filter((p) => p[0] < until).concat(pts);
   }
 
   /** How an average comparison is made for this entity: the cycle that repeats (the length of the period shown),
@@ -556,7 +598,7 @@ class NightGraphCard extends HTMLElement {
       // one step extra on each side, so the line reaches both edges
       const first = addUnit(floorUnit(range[0], plan.bucket), plan.bucket, -1);
       // against history an average sits in the middle of its step (a meter's reading at the end); statistics are drawn at the start
-      const f = plan.stats || (ec.curve || this._config.curve) === 'step' ? 0 : field === 'state' ? 1 : 0.5;
+      const f = plan.stats || this._attrSeries(ec) || (ec.curve || this._config.curve) === 'step' ? 0 : field === 'state' ? 1 : 0.5;
       pts = makeBuckets(first, addUnit(range[1], plan.bucket), plan.bucket).map(([bs, be]) => [bs + (be - bs) * f, at(bs)]);
     }
     return pts.some((p) => p[1] != null) ? pts.map((p) => { const q = p.slice(); q[1] = this._transform(ec, p[1]); return q; }) : [];
@@ -599,24 +641,27 @@ class NightGraphCard extends HTMLElement {
       const ahead = rolling ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
       const start = compareShift(cmp, range[0], -1) - (rolling ? Math.min(HOUR, (range[1] - range[0]) * 0.02) : 0);
       const end = Math.min(now, compareShift(cmp, range[1], -1) + ahead);
-      const res = (out[cmp.key] = { history: {}, stats: {} });
+      const res = (out[cmp.key] = { history: {}, stats: {}, end });
       if (!(start < end)) return;
       const hist = ecs.filter((e) => this._usesHistory(e));
       const stat = ecs.filter((e) => this._usesStats(e));
       const ids = (l) => [...new Set(l.map((e) => e.entity))];
+      const attrOf = (e) => !!e.attribute && !this._attrSeries(e);
       // 5-minute statistics are only kept for about 10 days
       const period = sp === '5minute' && now - start > 9 * DAY ? 'hour' : sp;
       try {
         const [plain, attr, stats] = await Promise.all([
-          fetchHistory(this._hass, ids(hist.filter((e) => !e.attribute)), start, end, false),
-          fetchHistory(this._hass, ids(hist.filter((e) => e.attribute)), start, end, true),
+          fetchHistory(this._hass, ids(hist.filter((e) => !attrOf(e))), start, end, false),
+          fetchHistory(this._hass, ids(hist.filter(attrOf)), start, end, true),
           stat.length ? fetchStatisticsMeta(this._hass, ids(stat)).then((meta) => {
             Object.assign(this._raw.meta, meta);
             return fetchStatistics(this._hass, ids(stat), start, end, period, [...new Set(stat.map((e) => this._statType(e)))]);
           }) : {},
         ]);
-        for (const ec of hist) res.history[histKey(ec)] = this._historyPoints(ec, ((ec.attribute ? attr : plain) || {})[ec.entity] || []);
         res.stats = stats || {};
+        await Promise.all(hist.map(async (ec) => {
+          res.history[histKey(ec)] = await this._comparePast(ec, ((attrOf(ec) ? attr : plain) || {})[ec.entity] || [], start, end);
+        }));
       } catch (err) {
         // eslint-disable-next-line no-console
         console.warn('nightgraph-card: compare:', err);
@@ -650,7 +695,8 @@ class NightGraphCard extends HTMLElement {
       hit = { sig, pts };
       cache.set(src, hit);
     }
-    const edge = Math.min(compareShift(cmp, now), range[1]);
+    // the last value is held to now, but not past what has been fetched
+    const edge = Math.min(compareShift(cmp, Math.min(now, res.end)), range[1]);
     const pts = this._timePoints(ec, type, range, unit, edge, hit.pts);
     return type === 'bar' ? pts.filter((p) => p[0] < range[1]) : pts;
   }
