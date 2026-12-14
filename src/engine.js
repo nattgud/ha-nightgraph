@@ -419,7 +419,8 @@ class NGChart {
         const v = pt[1];
         if (v == null) continue;
         if (s.type === 'bar' && stacked) {
-          const acc = stackAcc[ax.key] || (stackAcc[ax.key] = new Map());
+          const sk = ax.key + (s.compare || '');
+          const acc = stackAcc[sk] || (stackAcc[sk] = new Map());
           const cur = acc.get(pt[0]) || [0, 0];
           if (v >= 0) cur[0] += v; else cur[1] += v;
           acc.set(pt[0], cur);
@@ -463,7 +464,7 @@ class NGChart {
     for (const k of Object.keys(axes)) {
       const ax = axes[k];
       if (!ax.used) continue;
-      const own = ax.series || [];
+      const own = (ax.series || []).filter((x, i, l) => !x.compare || l.every((y) => y.compare));
       ax.color = own.length && own.every((x) => x.color === own[0].color) ? own[0].color : null;
       ax.title = multi ? String(ax.cfg.label != null ? ax.cfg.label : ax.cfg.unit || (own[0] && own[0].unit) || (ax.named ? k : '')) : '';
       let mn = ax.min;
@@ -598,7 +599,9 @@ class NGChart {
     const hoverT = this.pointer && this.pointer.x >= plot.l && this.pointer.x <= plot.r ? tAt(this.pointer.x) : null;
     let hoverBucket = null;
     if (bars.length) {
-      const nGroups = stacked ? 1 : bars.length;
+      // stacked: one stack for the period shown and one for each comparison period
+      const stacks = [...new Set(bars.map((s) => s.compare || ''))];
+      const nGroups = stacked ? stacks.length : bars.length;
       const acc = new Map();
       bars.forEach((s, gi) => {
         const ax = axOf(s);
@@ -612,12 +615,12 @@ class NGChart {
           const slot = px1 - px0;
           const inner = slot * (o.bar_width != null ? clamp(o.bar_width, 0.05, 1) : 0.78);
           const bw = Math.max(1, inner / nGroups - (nGroups > 1 && inner / nGroups > 4 ? 1 : 0));
-          const bx = px0 + (slot - inner) / 2 + (stacked ? 0 : gi * (inner / nGroups));
+          const bx = px0 + (slot - inner) / 2 + (stacked ? stacks.indexOf(s.compare || '') : gi) * (inner / nGroups);
           let yFrom = base;
           let yTo;
           const vv = v * prog;
           if (stacked) {
-            const key = s.axis + ':' + ts;
+            const key = s.axis + ':' + ts + (s.compare || '');
             const cur = acc.get(key) || [0, 0];
             const from = v >= 0 ? cur[0] : cur[1];
             yFrom = Y(ax, from);
@@ -630,7 +633,7 @@ class NGChart {
           const hovered = hoverT != null && hoverT >= ts && hoverT < te;
           if (hovered) hoverBucket = [ts, te];
           let col = s.color;
-          const barTh = o.color_by_threshold && ths.length && ax === axes.left;
+          const barTh = !s.compare && o.color_by_threshold && ths.length && ax === axes.left;
           const outlineTh = barTh && s.thStyle === 'outline' ? thresholdMatch(ths, v) : null;
           if (barTh && s.thStyle !== 'outline') col = thresholdColor(ths, v, s.color, s.thStrength);
           const yTop = Math.min(yFrom, yTo);
@@ -655,13 +658,14 @@ class NGChart {
     }
 
     /* --- lines / areas --- */
-    const lineSeries = vis.filter((s) => s.type !== 'bar');
+    // comparison periods go underneath
+    const lineSeries = vis.filter((s) => s.type !== 'bar').sort((a, b) => !!b.compare - !!a.compare);
     for (const s of lineSeries) {
       const ax = axOf(s);
       const segs = this._segments(s, X, (v) => Y(ax, v), x0, x1, plot);
       const curve = s.curve || 'smooth';
       const lw = s.lineWidth != null ? +s.lineWidth : 2;
-      const anyTh = o.color_by_threshold && ths.length && ax === axes.left;
+      const anyTh = !s.compare && o.color_by_threshold && ths.length && ax === axes.left;
       const outline = anyTh && s.thStyle === 'outline';
       const useTh = anyTh && !outline;
       if (s.type === 'area' || s.fillOpacity > 0) {
@@ -790,6 +794,7 @@ class NGChart {
     if ((show.min_max || show.average) && prog >= 1 && !spark) {
       ctx.font = this._font(10, 600);
       for (const s of lineSeries.concat(bars)) {
+        if (s.compare) continue;
         const ax = axOf(s);
         let mn = null;
         let mx = null;
@@ -871,7 +876,7 @@ class NGChart {
 
     /* --- sparkline header value --- */
     if (spark && vis.length) {
-      const s = vis[0];
+      const s = vis.find((x) => !x.compare) || vis[0];
       const last = s.current != null ? s.current : lastValue(s.points);
       ctx.textBaseline = 'alphabetic';
       ctx.textAlign = 'left';
@@ -890,6 +895,7 @@ class NGChart {
         let xx = W - 4;
         for (let i = vis.length - 1; i >= 1; i--) {
           const ss = vis[i];
+          if (ss.compare || ss === s) continue;
           const lbl = fmtNum(ss.current != null ? ss.current : lastValue(ss.points), ss.decimals, m.locale) + (ss.unit ? ' ' + ss.unit : '');
           ctx.fillStyle = ss.color;
           ctx.fillText(lbl, xx, 14);
@@ -934,6 +940,12 @@ class NGChart {
       } else {
         const t = hoverBucket ? hoverBucket[0] + (hoverBucket[1] - hoverBucket[0]) / 2 : hoverT;
         const pts = s.points;
+        if (s.compare) {
+          // another period's points are never at the exact same time: read its line at the pointer
+          const v = valueAt(pts, t, s.curve === 'step');
+          if (v != null) items.push({ s, pt: [t, v] });
+          continue;
+        }
         // no value at this time: before the series starts, after it ends, or inside a gap
         const slack = 4 * (x1 - x0) / plot.w;
         if (!pts.length || t < pts[0][0] - slack || t > pts[pts.length - 1][0] + slack) continue;
@@ -955,7 +967,7 @@ class NGChart {
       const px = (it) => X(it.pt[0]);
       let ref = null;
       for (const it of items) {
-        if (it.s.type === 'bar' || it.s.curve === 'step') continue;
+        if (it.s.type === 'bar' || it.s.curve === 'step' || it.s.compare) continue;
         const dx = Math.abs(px(it) - this.pointer.x);
         const dy = Math.abs(Y(axOf(it.s), it.pt[1]) - this.pointer.y);
         if (!ref || dx < ref.dx - 0.5 || (Math.abs(dx - ref.dx) <= 0.5 && dy < ref.dy)) ref = { it, dx, dy };
@@ -965,6 +977,11 @@ class NGChart {
         const rt = ref.it.pt[0];
         const kept = [];
         for (const it of items) {
+          if (it.s.compare && it.s.type !== 'bar') {
+            const v = valueAt(it.s.points, rt, it.s.curve === 'step');
+            if (v != null) kept.push({ s: it.s, pt: [rt, v] });
+            continue;
+          }
           if (it.s.type === 'bar' || it.s.curve === 'step' || it === ref.it) { kept.push(it); continue; }
           // this entity's own point nearest the snapped time, if it is close enough to count as "at that time"
           const pts = it.s.points;
@@ -1013,8 +1030,8 @@ class NGChart {
       label: it.s.name,
       value: fmtNum(it.pt[1], it.s.decimals, m.locale) + (it.s.unit ? ' ' + it.s.unit : ''),
     }));
-    if (stacked && bars.length > 1 && hoverBucket) {
-      const tot = items.filter((i) => i.s.type === 'bar').reduce((a, i) => a + i.pt[1], 0);
+    if (stacked && bars.filter((s) => !s.compare).length > 1 && hoverBucket && items.some((i) => i.s.type === 'bar' && !i.s.compare)) {
+      const tot = items.filter((i) => i.s.type === 'bar' && !i.s.compare).reduce((a, i) => a + i.pt[1], 0);
       rows.push({ label: 'Total', value: fmtNum(tot, items[0].s.decimals, m.locale) + (bars[0].unit ? ' ' + bars[0].unit : ''), bold: true });
     }
     this._tooltip(ctx, hx, this.pointer.y, fmtDateTime(headerT, m.locale, headerUnit), rows);

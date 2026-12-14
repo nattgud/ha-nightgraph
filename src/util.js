@@ -175,6 +175,92 @@ function parseDuration(v) {
   return n > 0 ? n * mult : null;
 }
 
+/* ---- comparison periods (compare: 1d, 7d, 1y, previous, 2026-12-01, or a list) ---- */
+
+const SPAN_UNIT = { today: 'day', yesterday: 'day', this_week: 'week', last_week: 'week', this_month: 'month', last_month: 'month', this_year: 'year' };
+
+/** The comparisons a config value asks for, as [{unit, n, key, date}]: each lies n units before the period shown.
+ *  `start` is when that period starts, `backMs` the length of a rolling one. Unknown values are left out. */
+function parseCompare(v, span, start, backMs, now) {
+  if (v == null || v === false || v === '') return [];
+  const list = (Array.isArray(v) ? v : [v]).flatMap((x) => (typeof x === 'string' ? x.split(',') : [x]));
+  const cal = SPAN_UNIT[span];
+  const out = [];
+  for (const raw of list) {
+    let c = null;
+    const t = (raw instanceof Date ? raw.toISOString() : String(raw == null ? '' : raw)).trim().toLowerCase();
+    const date = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/);
+    const cm = t.match(/^-?(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
+    if (t === 'true' || t === 'previous') {
+      if (cal) c = { unit: cal, n: 1 };
+      else if (!backMs) c = { unit: 'day', n: 1 };
+      else c = backMs % DAY === 0 ? { unit: 'day', n: backMs / DAY } : { unit: 'ms', n: backMs };
+    } else if (date) {
+      // the day, week, month or year that holds the date, against the one shown (rolling: that day against today)
+      const d = wallTime(+date[1], +date[2] - 1, +date[3]);
+      const a = wallParts(cal ? start : now);
+      const b = wallParts(d);
+      if (cal === 'year') c = { unit: 'year', n: a.y - b.y };
+      else if (cal === 'month') c = { unit: 'month', n: (a.y - b.y) * 12 + a.mo - b.mo };
+      else if (cal === 'week') c = { unit: 'week', n: Math.round((startOfWeek(start) - startOfWeek(d)) / (7 * DAY)) };
+      else c = { unit: 'day', n: Math.round((startOfDay(cal ? start : now) - d) / DAY) };
+      c.date = d;
+    } else if (cm) {
+      c = { unit: cm[2][0] === 'd' ? 'day' : cm[2][0] === 'w' ? 'week' : cm[2][0] === 'm' ? 'month' : 'year', n: +cm[1] };
+    } else {
+      const ms = parseDuration(t.replace(/^-/, ''));
+      if (ms) c = { unit: 'ms', n: ms };
+    }
+    if (!c || !(c.n > 0)) continue;
+    c.key = c.n + c.unit;
+    if (!out.some((o) => o.key === c.key)) out.push(c);
+  }
+  return out;
+}
+
+/** Move a time n units ahead (dir 1) or back (dir -1), by the clock on the wall: 14:00 stays 14:00. */
+function compareShift(cmp, t, dir = 1) {
+  return cmp.unit === 'ms' ? t + dir * cmp.n : addUnit(t, cmp.unit, dir * cmp.n);
+}
+
+/** "yesterday", "7 days ago", "last month" or a date, in the user's language. */
+function compareLabel(cmp, span, locale) {
+  if (cmp.date) return dateFormat(locale, { day: 'numeric', month: 'short', year: 'numeric' }).format(cmp.date);
+  let { unit, n } = cmp;
+  if (unit === 'ms') [unit, n] = n % HOUR === 0 ? ['hour', n / HOUR] : n >= MIN ? ['minute', Math.round(n / MIN)] : ['second', Math.round(n / 1000)];
+  // counted from now: a day before yesterday is two days ago
+  if (/^(yesterday|last_)/.test(span || '') && SPAN_UNIT[span] === unit) n += 1;
+  const opts = { numeric: 'auto' };
+  let f;
+  try { f = new Intl.RelativeTimeFormat(locale, opts); } catch (e) { f = new Intl.RelativeTimeFormat('en', opts); }
+  return f.format(-n, unit);
+}
+
+/** Move points ahead to the period shown. Times always increase (the extra hour when clocks go back is dropped). */
+function shiftPoints(pts, cmp) {
+  const out = [];
+  let last = -Infinity;
+  for (const p of pts) {
+    const t = compareShift(cmp, p[0]);
+    if (t <= last) continue;
+    last = t;
+    out.push(p.length > 2 ? [t, p[1], compareShift(cmp, p[2])] : [t, p[1]]);
+  }
+  return out;
+}
+
+/** The value of a drawn line at a time: between two points, or held for step lines. Null outside the data or in a gap. */
+function valueAt(pts, t, step) {
+  const i = binarySearch(pts, t);
+  const a = pts[i];
+  const b = pts[i + 1];
+  if (!a || a[0] > t || a[1] == null) return null;
+  if (a[0] === t) return a[1];
+  if (!b) return null;
+  if (step || b[1] == null) return a[1];
+  return a[1] + ((b[1] - a[1]) * (t - a[0])) / (b[0] - a[0]);
+}
+
 /** A CSS font size from config: a number (or "14") is pixels, "1.2em" / "90%" / "14px" pass through. Else null. */
 function cssSize(v) {
   if (v == null || v === '') return null;

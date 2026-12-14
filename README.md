@@ -10,6 +10,7 @@ Fast, good-looking charts for Home Assistant dashboards. NightGraph draws everyt
 - **Two data sources:** recorder **history** (every state change) or **long-term statistics** (5-minute/hourly/daily/weekly/monthly aggregates that are kept forever, which is ideal for energy).
 - **Graphical editor:** pick the chart type from tiles, add entities, and set colors, axes, thresholds and display options. No YAML needed.
 - **Mixed charts:** draw each entity as a line, area or bar on the same chart, with a second Y axis on the right.
+- **Comparison:** draw yesterday, last week, last year or any other date on top of the period shown.
 - **Bar grouping:** group into 5 min, 15 min, hour, day, week, month or year buckets, using mean (time weighted), min, max, median, first, last, sum, count or delta (for counters/meters). Bars can be stacked.
 - **Thresholds:** dashed lines with labels, shaded bands, threshold-colored lines/bars/gauges/heatmaps.
 - **Interactive:** hover/tap tooltips that only list entities with a value at that time (with many entities they fit in columns; on touch screens a tapped tooltip stays until you tap somewhere else), zoom by dragging, scroll wheel or pinch, all the way down to seconds (double-click or double-tap to reset), click the legend to hide series, click a value to open the entity's details.
@@ -136,6 +137,7 @@ entities:
 | `span` | `rolling` | `rolling`, `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year`. Calendar periods start exactly at their start: `today` draws no values from yesterday |
 | `hours_to_show` | `24` | Window length when `span: rolling`: hours (`24`, `0.5`) or a duration (`10min`, `2h`, `3d`, `1w`). `0` together with `show_future` shows only what lies ahead, nothing from before now |
 | `show_future` | off | Reach past now to show future values, like forecasts and price lists. `auto` reaches as far as values exist. A duration such as `12h` or `2d` (or a number of hours) is a fixed time ahead. Works with every `span`. Sensors themselves still stop at now |
+| `compare` | off | Draw an earlier period on top of the one shown: `1d`, `7d`, `2w`, `1mo`, `1y`, `previous`, a date (`2026-12-01`), or a list of them. Can be set per entity. See [Comparing periods](#comparing-periods) |
 | `now_line` | `true` | Draw a dashed "now" line when `show_future` is on |
 | `source` | `history` | `history` or `statistics` |
 | `period` | `auto` | Bucket size for bars and statistics: `5minute`, `15minute`, `hour`, `day`, `week`, `month`, `year` |
@@ -192,6 +194,7 @@ entities:
 | `attribute_time_key` | Which key in each list item holds the time in `series` mode, e.g. `datetime`. Detected automatically when left out (`datetime`, `start`, `time`, `timestamp`…) |
 | `stat_type`, `aggregate`, `source` | Override the card setting for this entity |
 | `multiply`, `offset`, `invert` | Transform values |
+| `compare` | Comparison for this entity (overrides the card value). `false` turns it off |
 | `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
 | `threshold_strength` | Threshold color strength for this entity, 0–100 % (overrides the card value) |
 | `threshold_style`, `threshold_outline_width` | Threshold style for this entity (`color` or `outline`) and outline width (override the card values) |
@@ -200,6 +203,26 @@ entities:
 | `hide_in_graph` | Show the value in the header only: the series isn't drawn, and it's left out of the legend, the axes and the brush |
 | `hide_in_legend` | Leave this entity out of the legend (it's still drawn) |
 | `hide_in_brush` | Leave this entity out of the brush overview (in the editor: *Appearance* → *Entities in the brush*) |
+
+### Comparing periods
+
+`compare` draws the same sensors from an earlier period on the same time axis, so yesterday's 14:00 is at today's 14:00. The comparison is paler and dashed, has its own name in the legend and tooltip ("Outdoor (yesterday)"), and covers the whole period, also the hours that haven't happened yet.
+
+```yaml
+type: custom:nightgraph-card
+span: today
+compare: 1d          # or a list: [1d, 7d]
+entities:
+  - sensor.outdoor_temperature
+  - entity: sensor.humidity
+    compare: false   # not this one
+```
+
+- `1d`, `7d`, `2w`, `1mo`, `1y`: that far back. Durations like `12h` work too.
+- `previous`: the period before the one shown, e.g. last week with `span: this_week`.
+- `2026-12-01`: that day, or the week, month or year it belongs to when the chart shows one.
+
+It works for line, area, bar and sparkline charts. Bars are drawn next to each other, and stacked bars get one stack per period. Home Assistant keeps about 10 days of history by default, so use `source: statistics` to look further back. Lists drawn as a series and `data_generator` can't be compared, since only their current content is known.
 
 ### Attributes
 

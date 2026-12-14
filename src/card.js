@@ -420,6 +420,7 @@ class NightGraphCard extends HTMLElement {
       unit,
       start: c.span === 'rolling' ? null : range[0],
       fut: c.show_future,
+      cmp: c.entities.map((e) => this._compares(e, range).map((x) => x.key)),
       k: this._kind(),
     });
     if (!force && key === this._fetchKey) { this._scheduleRender(); return; }
@@ -448,7 +449,9 @@ class NightGraphCard extends HTMLElement {
       const types = [...new Set(statEcs.map((e) => this._statType(e)))];
       const sp = statPeriod(unit === 'year' ? 'month' : unit);
       jobs.push(statIds.length ? fetchStatistics(hass, statIds, range[0], range[1], sp, types) : Promise.resolve({}));
+      const cmpJob = this._fetchCompare(range, sp);
       const [hPlain, hAttr, stats] = await Promise.all(jobs);
+      const compare = await cmpJob;
       if (seq !== this._seq) return;
       const history = {};
       for (const ec of histEcs) {
@@ -457,17 +460,10 @@ class NightGraphCard extends HTMLElement {
           continue;
         }
         const src = ec.attribute ? hAttr : hPlain;
-        const rows = (src && src[ec.entity]) || [];
-        let lastAttrs = null;
-        const plan = ec.attribute ? this._plan(ec) : null;
-        history[histKey(ec)] = rows.map((e) => {
-          // minimal responses only carry attributes on the first row
-          if (ec.attribute && (e.a || e.attributes)) lastAttrs = e.a || e.attributes;
-          const [t, raw] = historyEntry(e.a || e.attributes || !ec.attribute ? e : { ...e, a: lastAttrs }, ec.attribute);
-          return [t, this._num(ec, raw, plan)];
-        }).filter((p) => isFinite(p[0])).sort((a, b) => a[0] - b[0]);
+        history[histKey(ec)] = this._historyPoints(ec, (src && src[ec.entity]) || []);
       }
       this._raw.history = history;
+      this._raw.compare = compare;
       this._raw.stats = stats || {};
       this._raw.statUnit = sp;
       this._error = null;
@@ -479,6 +475,103 @@ class NightGraphCard extends HTMLElement {
     }
     this._loading = false;
     this._scheduleRender();
+  }
+
+  /** History rows as [time, value] points. */
+  _historyPoints(ec, rows) {
+    let lastAttrs = null;
+    const plan = ec.attribute ? this._plan(ec) : null;
+    return rows.map((e) => {
+      // minimal responses only carry attributes on the first row
+      if (ec.attribute && (e.a || e.attributes)) lastAttrs = e.a || e.attributes;
+      const [t, raw] = historyEntry(e.a || e.attributes || !ec.attribute ? e : { ...e, a: lastAttrs }, ec.attribute);
+      return [t, this._num(ec, raw, plan)];
+    }).filter((p) => isFinite(p[0])).sort((a, b) => a[0] - b[0]);
+  }
+
+  /** The earlier periods this entity is compared with (compare on the card or the entity; false turns it off). */
+  _compares(ec, range) {
+    const c = this._config;
+    const v = ec.compare !== undefined && ec.compare !== '' ? ec.compare : c.compare;
+    if (v == null || v === false || v === '' || !['time', 'sparkline'].includes(this._kind())) return [];
+    // lists and generated points only exist as they are now, not as they were then
+    if (ec.hidden || ec.hide_in_graph || this._attrSeries(ec)) return [];
+    const now = Date.now();
+    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now);
+  }
+
+  /** Fetch the comparison periods: {period key: {history, stats}}, with their original times.
+   *  A failure here only leaves out the comparison, never the chart itself. */
+  async _fetchCompare(range, sp) {
+    const groups = new Map();
+    for (const ec of this._config.entities) {
+      for (const cmp of this._compares(ec, range)) {
+        if (!groups.has(cmp.key)) groups.set(cmp.key, { cmp, ecs: [] });
+        groups.get(cmp.key).ecs.push(ec);
+      }
+    }
+    const out = {};
+    await Promise.all([...groups.values()].map(async ({ cmp, ecs }) => {
+      const now = Date.now();
+      const rolling = !this._fixedStart();
+      // a rolling window moves on until the next reload: fetch what it will need
+      const ahead = rolling ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
+      const start = compareShift(cmp, range[0], -1) - (rolling ? Math.min(HOUR, (range[1] - range[0]) * 0.02) : 0);
+      const end = Math.min(now, compareShift(cmp, range[1], -1) + ahead);
+      const res = (out[cmp.key] = { history: {}, stats: {} });
+      if (!(start < end)) return;
+      const hist = ecs.filter((e) => this._usesHistory(e));
+      const stat = ecs.filter((e) => this._usesStats(e));
+      const ids = (l) => [...new Set(l.map((e) => e.entity))];
+      // 5-minute statistics are only kept for about 10 days
+      const period = sp === '5minute' && now - start > 9 * DAY ? 'hour' : sp;
+      try {
+        const [plain, attr, stats] = await Promise.all([
+          fetchHistory(this._hass, ids(hist.filter((e) => !e.attribute)), start, end, false),
+          fetchHistory(this._hass, ids(hist.filter((e) => e.attribute)), start, end, true),
+          stat.length ? fetchStatisticsMeta(this._hass, ids(stat)).then((meta) => {
+            Object.assign(this._raw.meta, meta);
+            return fetchStatistics(this._hass, ids(stat), start, end, period, [...new Set(stat.map((e) => this._statType(e)))]);
+          }) : {},
+        ]);
+        for (const ec of hist) res.history[histKey(ec)] = this._historyPoints(ec, ((ec.attribute ? attr : plain) || {})[ec.entity] || []);
+        res.stats = stats || {};
+      } catch (err) {
+        // eslint-disable-next-line no-console
+        console.warn('nightgraph-card: compare:', err);
+      }
+    }));
+    return out;
+  }
+
+  /** An entity's points from a comparison period, moved to the period shown. */
+  _comparePoints(ec, cmp, type, range, unit, now) {
+    const res = (this._raw.compare || {})[cmp.key];
+    if (!res) return [];
+    const stats = this._usesStats(ec);
+    const src = stats ? res.stats[ec.entity] : res.history[histKey(ec)];
+    if (!src || !src.length) return [];
+    // moving many points takes a moment: keep the result until new data arrives
+    const cache = this._cmpCache || (this._cmpCache = new WeakMap());
+    const st = this._statType(ec);
+    const sig = `${cmp.key}|${stats ? st : ''}|${stats && type === 'bar' ? unit : ''}|${NG_LOC.key}`;
+    let hit = cache.get(src);
+    if (!hit || hit.sig !== sig) {
+      let pts = shiftPoints(stats ? statPoints(src, st) : src, cmp);
+      if (stats && type === 'bar' && unit !== 'year') {
+        // line the bars up with the bars they are compared with (weeks start on other dates other years)
+        const seen = new Set();
+        pts = pts.map((p) => {
+          const bs = floorUnit(p[0] + (UNIT_MS[unit] || HOUR) / 2, unit);
+          return [bs, p[1], addUnit(bs, unit)];
+        }).filter((p) => !seen.has(p[0]) && seen.add(p[0]));
+      }
+      hit = { sig, pts };
+      cache.set(src, hit);
+    }
+    const edge = Math.min(compareShift(cmp, now), range[1]);
+    const pts = this._timePoints(ec, type, range, unit, edge, hit.pts);
+    return type === 'bar' ? pts.filter((p) => p[0] < range[1]) : pts;
   }
 
   _scheduleRender() {
@@ -684,17 +777,43 @@ class NightGraphCard extends HTMLElement {
         s.points = this._timePoints(ec, s.type, range, unit, now);
       }
       model.series.push(s);
+      // optional: the same entity in earlier periods, paler and dashed
+      this._compares(ec, range).forEach((cmp, j) => {
+        const bar = s.type === 'bar';
+        const type = bar ? 'bar' : 'line';
+        const points = this._comparePoints(ec, cmp, type, range, unit, now);
+        if (!points.length) return;
+        const id = `${i}~${cmp.key}`;
+        model.series.push({
+          ...s,
+          id,
+          compare: cmp.key,
+          name: `${s.name} (${compareLabel(cmp, c.span, model.locale)})`,
+          color: mixColor(model.theme.bg, s.color, [0.6, 0.45, 0.35][Math.min(j, 2)]),
+          current: null,
+          rawState: null,
+          hidden: this._hiddenRuntime.has(id),
+          type,
+          lineWidth: Math.max(1.5, +s.lineWidth || 0),
+          fillOpacity: 0,
+          showPoints: false,
+          inBrush: false,
+          dash: ['6 4', '2 4', '10 4 2 4'][j % 3],
+          points,
+        });
+      });
     });
 
     if (kind === 'heatmap') model.heatmap = this._heatmap(model, range);
     return model;
   }
 
-  _timePoints(ec, type, range, unit, now) {
+  /** `given`: points of a comparison period, already moved to this one; `now` is then where they end. */
+  _timePoints(ec, type, range, unit, now, given) {
     let pts;
     if (this._usesStats(ec)) {
       const st = this._statType(ec);
-      pts = statPoints(this._raw.stats[ec.entity], st);
+      pts = given || statPoints(this._raw.stats[ec.entity], st);
       if (unit === 'year') {
         const agg = st === 'change' ? 'sum' : st === 'max' ? 'max' : st === 'min' ? 'min' : st === 'state' || st === 'sum' ? 'last' : 'mean';
         pts = makeBuckets(range[0], range[1], 'year').map(([bs, be]) => {
@@ -712,7 +831,7 @@ class NightGraphCard extends HTMLElement {
       }
       if (type !== 'bar') pts = pts.map((p) => [p[0], p[1]]);
     } else {
-      const raw = this._raw.history[histKey(ec)] || [];
+      const raw = given || this._raw.history[histKey(ec)] || [];
       if (type === 'bar') {
         // a list drawn as a series may hold future values: fill buckets up to its last interval, not just to now
         let cut = now;
@@ -844,16 +963,17 @@ class NightGraphCard extends HTMLElement {
     this.$.states.hidden = !statesOn;
     if (statesOn) {
       this.$.states.innerHTML = model.series.filter((s) => {
-        const ec = c.entities[+s.id];
+        const ec = c.entities[parseInt(s.id, 10)];
+        if (s.compare) return headerLegend && !ec.hide_in_legend;
         // as the legend: also series switched off here, and the ones without a value shown (name only)
         if (headerLegend) return !ec.hidden && !(ec.hide_state && (ec.hide_in_graph || ec.hide_in_legend));
         return !ec.hide_state && (!s.hidden || s.headerOnly);
       }).map((s) => {
-        const ec = c.entities[+s.id];
+        const ec = c.entities[parseInt(s.id, 10)];
         const toggle = headerLegend && !s.headerOnly && !ec.hide_in_legend;
         const off = toggle && this._hiddenRuntime.has(s.id);
         const name = `<div class="n"${toggle ? ` data-idx="${s.id}" title="Show / hide in the chart"` : ''}><span class="dot" style="background:${esc(s.color)}"></span>${esc(s.name)}</div>`;
-        if (headerLegend && ec.hide_state) return `<div class="state mini${off ? ' off' : ''}">${name}</div>`;
+        if (s.compare || (headerLegend && ec.hide_state)) return `<div class="state mini${off ? ' off' : ''}">${name}</div>`;
         return `
         <div class="state${off ? ' off' : ''}" data-entity="${esc(s.entity)}" title="${esc(s.entity)}">
           <div class="v">${esc(fmtNum(s.current != null ? s.current : lastValue(s.points), s.decimals, model.locale))}<span class="u">${esc(s.unit || '')}</span></div>
@@ -915,7 +1035,7 @@ class NightGraphCard extends HTMLElement {
       return `<div class="li"><span>${esc(fmtNum(hm.min, hm.decimals, L))}</span><span class="grad" style="background:${grad}"></span><span>${esc(fmtNum(hm.max, hm.decimals, L))} ${esc(hm.unit || '')}</span></div>`;
     }
     const total = model.kind === 'pie' ? model.series.filter((s) => !s.hidden && s.value > 0).reduce((a, s) => a + s.value, 0) : 0;
-    return model.series.filter((s) => !s.headerOnly && !(c.entities[+s.id] || {}).hide_in_legend).map((s) => {
+    return model.series.filter((s) => !s.headerOnly && !(c.entities[parseInt(s.id, 10)] || {}).hide_in_legend).map((s) => {
       const off = this._hiddenRuntime.has(s.id);
       let extra = '';
       if (model.kind === 'pie') {

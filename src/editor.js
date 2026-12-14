@@ -548,6 +548,11 @@ class NightGraphCardEditor extends HTMLElement {
       if (span === 'rolling') {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
       }
+      if (time) {
+        html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, 2026-12-01', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. Further back than the history is kept needs statistics as the data source.' }]);
+        const cur = Array.isArray(this._c.compare) ? this._c.compare.join(', ') : String(this._c.compare ?? '');
+        html += `<div class="chips">${[['', 'Off'], ['previous', 'Previous period'], ['1d', 'Day before'], ['7d', 'Week before'], ['1y', 'Year before']].map(([v, l]) => `<button class="chip${v === cur ? ' on' : ''}" data-act="set" data-p="compare" data-v="${v}">${l}</button>`).join('')}</div>`;
+      }
       html += this._fields([
         ...(() => {
           const fut = this._c.show_future;
@@ -655,6 +660,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('multiply'), l: 'Multiply by', t: 'number', ph: '1' },
           { p: P('offset'), l: 'Add offset', t: 'number', ph: '0' },
           { p: P('invert'), l: 'Invert sign', t: 'bool' },
+          { p: P('compare'), l: 'Compare with', t: 'text', ph: 'Same as chart', h: 'E.g. 1d, 7d, previous. off: not this entity.', if: () => time && !ec.data_generator },
           { p: P('min'), l: 'Gauge min', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.min')) },
           { p: P('max'), l: 'Gauge max', t: 'number', if: () => type === 'gauge', ph: String(this._val('gauge.max')) },
         ]);
