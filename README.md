@@ -174,6 +174,8 @@ entities:
 | `donut_width` / `donut_label` | | Ring width (0–1) and center text |
 | `show` | | See below |
 
+`show.min_max` is `true` (min and max), `false`, `min` or `max`; each entity can override it with `min_max`.
+
 `show` options: `header`, `states`, `legend`, `legend_position` (`bottom`/`top`/`header`/`none`; `header` makes the current values the legend, so there's just one row: click a name to hide its series, click a value to open the entity. Entities with `hide_state` are listed there by name only. `none` hides the legend), `legend_values`, `tooltip`, `grid`, `x_axis`, `y_axis`, `points`, `min_max`, `average`, `thresholds`, `threshold_bands`, `glow`, `pie_labels`.
 
 ### Entity
@@ -196,6 +198,7 @@ entities:
 | `multiply`, `offset`, `invert` | Transform values |
 | `compare` | Comparison for this entity (overrides the card value). `false` turns it off |
 | `curve`, `line_width`, `fill_opacity`, `dash`, `show_points` | Line styling |
+| `min_max` | Min / max markers for this entity: `both`, `min`, `max` or `none` (overrides `show.min_max`) |
 | `threshold_strength` | Threshold color strength for this entity, 0–100 % (overrides the card value) |
 | `threshold_style`, `threshold_outline_width` | Threshold style for this entity (`color` or `outline`) and outline width (override the card values) |
 | `min`, `max` | Gauge range for this entity |

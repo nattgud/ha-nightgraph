@@ -871,6 +871,8 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        // min / max markers: per entity, else the card's show.min_max
+        minMax: minMaxMode(ec.min_max) || minMaxMode(c.show.min_max) || 'none',
         inBrush: !ec.hide_in_brush,
         thStyle: String((ec.threshold_style || c.threshold_style || 'color')).toLowerCase() === 'outline' ? 'outline' : 'color',
         thOutlineWidth: clamp(parseFloat(ec.threshold_outline_width ?? c.threshold_outline_width) || 1.5, 0.5, 10),

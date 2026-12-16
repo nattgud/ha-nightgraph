@@ -1,7 +1,7 @@
-/*! NightGraph v1.9.3 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.9.4 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.9.3';
+const NG_VERSION = '1.9.4';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -320,6 +320,16 @@ function valueAt(pts, t, step) {
   if (!b) return null;
   if (step || b[1] == null) return a[1];
   return a[1] + ((b[1] - a[1]) * (t - a[0])) / (b[0] - a[0]);
+}
+
+/** Which min / max markers to draw: 'both', 'min', 'max' or 'none'. true = both; null when not set. */
+function minMaxMode(v) {
+  if (v == null || v === '') return null;
+  if (v === true) return 'both';
+  if (v === false) return 'none';
+  const t = String(v).trim().toLowerCase();
+  if (['min', 'max', 'both', 'none'].includes(t)) return t;
+  return ['true', 'on', 'yes'].includes(t) ? 'both' : 'none';
 }
 
 /** A CSS font size from config: a number (or "14") is pixels, "1.2em" / "90%" / "14px" pass through. Else null. */
@@ -2064,7 +2074,7 @@ class NGChart {
     }
 
     /* --- min / max / average annotations --- */
-    if ((show.min_max || show.average) && prog >= 1 && !spark) {
+    if ((show.average || m.series.some((s) => s.minMax && s.minMax !== 'none')) && prog >= 1 && !spark) {
       ctx.font = this._font(10, 600);
       for (const s of lineSeries.concat(bars)) {
         if (s.compare) continue;
@@ -2095,8 +2105,10 @@ class NGChart {
           ctx.restore();
           this._badge(ctx, plot.l + 4, y, 'ø ' + fmtNum(avg, s.decimals, m.locale) + unit, s.color, 'left', plot);
         }
-        if (show.min_max) {
+        const mm = s.minMax || (show.min_max ? 'both' : 'none');
+        if (mm !== 'none') {
           for (const [pt, up] of [[mx, true], [mn, false]]) {
+            if (mm !== 'both' && mm !== (up ? 'max' : 'min')) continue;
             const bx = s.type === 'bar' ? (X(pt[0]) + X(pt[2] || pt[0])) / 2 : X(pt[0]);
             const by = Y(ax, pt[1]);
             ctx.fillStyle = s.color;
@@ -4087,6 +4099,8 @@ class NightGraphCard extends HTMLElement {
         lineWidth: ec.line_width !== undefined ? ec.line_width : c.line_width,
         fillOpacity: ec.fill_opacity !== undefined ? +ec.fill_opacity : c.fill_opacity !== undefined ? +c.fill_opacity : (kind === 'sparkline' ? 0.25 : undefined),
         showPoints: ec.show_points,
+        // min / max markers: per entity, else the card's show.min_max
+        minMax: minMaxMode(ec.min_max) || minMaxMode(c.show.min_max) || 'none',
         inBrush: !ec.hide_in_brush,
         thStyle: String((ec.threshold_style || c.threshold_style || 'color')).toLowerCase() === 'outline' ? 'outline' : 'color',
         thOutlineWidth: clamp(parseFloat(ec.threshold_outline_width ?? c.threshold_outline_width) || 1.5, 0.5, 10),
@@ -4706,6 +4720,8 @@ class NightGraphCardEditor extends HTMLElement {
     if (t === 'number' && v !== undefined && !isFinite(v)) v = undefined;
     // durations and sizes: a plain number is stored as a number (hours / pixels)
     if (t === 'text' && typeof v === 'string' && /^(hours_to_show|font_size\.)/.test(p) && /^\d+(\.\d+)?$/.test(v.trim())) v = +v.trim();
+    // on/off kept as true/false, like before it had more choices
+    if (p === 'show.min_max' && (v === 'true' || v === 'false')) v = v === 'true';
     if (v === '__new' && /^entities\.\d+\.axis$/.test(p)) v = this._newAxisName(+p.split('.')[1]);
     if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
       // still default: keep config tidy
@@ -5086,6 +5102,7 @@ class NightGraphCardEditor extends HTMLElement {
           { p: P('fill_opacity'), l: 'Fill opacity (0–1)', t: 'number', min: 0, max: 1, step: 0.05, if: () => time && sType !== 'bar' },
           { p: P('dash'), l: 'Dash pattern', t: 'text', ph: 'e.g. 6 4', if: () => time && sType !== 'bar' },
           { p: P('show_points'), l: 'Show points', t: 'bool', if: () => time && sType !== 'bar' },
+          { p: P('min_max'), l: 'Min / max markers', t: 'select', o: [['', 'Same as chart'], ['both', 'Min and max'], ['min', 'Only min'], ['max', 'Only max'], ['none', 'None']], if: () => time && type !== 'sparkline' },
         ]);
         html += this._sec(`${i}:thr`, 'Thresholds', null, [
           { p: P('threshold_style'), l: 'Threshold style', t: 'select', o: [['', 'Same as chart'], ['color', 'Recolor the line'], ['outline', 'Outline around the line']], if: () => (this._c.thresholds || []).length > 0 && this._val('color_by_threshold') && ['line', 'area', 'bar', 'sparkline'].includes(type), rr: true },
@@ -5249,7 +5266,7 @@ class NightGraphCardEditor extends HTMLElement {
       { p: 'show.x_axis', l: 'X axis labels', t: 'bool', if: () => time && type !== 'sparkline' },
       { p: 'show.y_axis', l: 'Y axis labels', t: 'bool', if: () => time && type !== 'sparkline' },
       { p: 'show.points', l: 'Data points', t: 'bool', if: () => time },
-      { p: 'show.min_max', l: 'Min / max markers', t: 'bool', if: () => time && type !== 'sparkline' },
+      { p: 'show.min_max', l: 'Min / max markers', t: 'select', o: [['false', 'None'], ['true', 'Min and max'], ['min', 'Only min'], ['max', 'Only max']], if: () => time && type !== 'sparkline' },
       { p: 'show.average', l: 'Average line', t: 'bool', if: () => time && type !== 'sparkline' },
       { p: 'show.pie_labels', l: 'Percent labels', t: 'bool', if: () => type === 'pie' || type === 'donut' },
       { p: 'show.glow', l: 'Neon glow', t: 'bool', if: () => time || type === 'gauge' },

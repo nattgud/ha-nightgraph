@@ -317,6 +317,16 @@ function valueAt(pts, t, step) {
   return a[1] + ((b[1] - a[1]) * (t - a[0])) / (b[0] - a[0]);
 }
 
+/** Which min / max markers to draw: 'both', 'min', 'max' or 'none'. true = both; null when not set. */
+function minMaxMode(v) {
+  if (v == null || v === '') return null;
+  if (v === true) return 'both';
+  if (v === false) return 'none';
+  const t = String(v).trim().toLowerCase();
+  if (['min', 'max', 'both', 'none'].includes(t)) return t;
+  return ['true', 'on', 'yes'].includes(t) ? 'both' : 'none';
+}
+
 /** A CSS font size from config: a number (or "14") is pixels, "1.2em" / "90%" / "14px" pass through. Else null. */
 function cssSize(v) {
   if (v == null || v === '') return null;

@@ -791,7 +791,7 @@ class NGChart {
     }
 
     /* --- min / max / average annotations --- */
-    if ((show.min_max || show.average) && prog >= 1 && !spark) {
+    if ((show.average || m.series.some((s) => s.minMax && s.minMax !== 'none')) && prog >= 1 && !spark) {
       ctx.font = this._font(10, 600);
       for (const s of lineSeries.concat(bars)) {
         if (s.compare) continue;
@@ -822,8 +822,10 @@ class NGChart {
           ctx.restore();
           this._badge(ctx, plot.l + 4, y, 'ø ' + fmtNum(avg, s.decimals, m.locale) + unit, s.color, 'left', plot);
         }
-        if (show.min_max) {
+        const mm = s.minMax || (show.min_max ? 'both' : 'none');
+        if (mm !== 'none') {
           for (const [pt, up] of [[mx, true], [mn, false]]) {
+            if (mm !== 'both' && mm !== (up ? 'max' : 'min')) continue;
             const bx = s.type === 'bar' ? (X(pt[0]) + X(pt[2] || pt[0])) / 2 : X(pt[0]);
             const by = Y(ax, pt[1]);
             ctx.fillStyle = s.color;
