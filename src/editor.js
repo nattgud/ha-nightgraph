@@ -23,7 +23,8 @@ return Object.entries(attributes)
   .map(([key, value]) => [today + parseFloat(key.slice(1)) * HOUR, value]);`;
 
 const OPT = {
-  span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year']],
+  span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year'], ['__whole', 'Whole periods (e.g. the last 7 days)'], ['__own', 'Custom start and end']],
+  whole_unit: [['hour', 'Hours'], ['day', 'Days'], ['week', 'Weeks'], ['month', 'Months'], ['year', 'Years']],
   source: [['history', 'History (recorder states)'], ['statistics', 'Long-term statistics']],
   period: [['auto', 'Auto'], ['5minute', '5 minutes'], ['15minute', '15 minutes'], ['hour', 'Hour'], ['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']],
   stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
@@ -262,6 +263,62 @@ class NightGraphCardEditor extends HTMLElement {
     return /^entities\./.test(p) ? undefined : getPath(DEFAULTS, p);
   }
 
+  /** Which kind of time range is set: a span name, '__whole' (n whole periods) or '__own' (start / end as text). */
+  _spanMode() {
+    const { start, end } = this._c;
+    if (start == null || start === '') return this._spanOwn ? '__own' : this._val('span');
+    return !this._spanOwn && wholeSpan(start, end) ? '__whole' : '__own';
+  }
+
+  /** The time range fields that aren't stored as they are shown. */
+  _setSpan(p, v) {
+    const c = this._c;
+    const w = wholeSpan(c.start, c.end) || { unit: 'day', n: 7, current: true };
+    if (p === '__span') {
+      this._spanOwn = v === '__own';
+      if (v === '__whole' || v === '__own') {
+        if (v === '__whole' || c.start == null || c.start === '') Object.assign(c, wholeSpanConfig(w.unit, w.n, w.current));
+        delete c.span;
+      } else {
+        delete c.start;
+        delete c.end;
+        setPath(c, 'span', v === DEFAULTS.span ? undefined : v);
+      }
+      return;
+    }
+    if (p === '__whole.unit') w.unit = v;
+    if (p === '__whole.n') w.n = v == null ? 7 : clamp(v, 0, 9999);
+    if (p === '__whole.current') w.current = !!v;
+    Object.assign(c, wholeSpanConfig(w.unit, w.n, w.current));
+  }
+
+  /** What start / end give right now, as text. */
+  _spanPreview() {
+    const { start, end } = this._c;
+    if (start == null || start === '') return '<p class="hint">Fill in a start.</p>';
+    const now = Date.now();
+    const r = customSpan(start, end, now);
+    if (!r) {
+      const bad = !parseEdge(start, false, now) ? `Can't read the start "${esc(start)}".`
+        : end != null && end !== '' && !parseEdge(end, true, now) ? `Can't read the end "${esc(end)}".` : 'The end must be after the start.';
+      return `<p class="hint">⚠ ${bad} Until then the chart shows its ordinary time range.</p>`;
+    }
+    const L = (this._hass && this._hass.locale && this._hass.locale.language) || (this._hass && this._hass.language) || navigator.language;
+    const f = dateFormat(L, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return `<p class="hint">Shows now: ${esc(f.format(r.start))} – ${esc(f.format(r.end))}</p>`;
+  }
+
+  /** Bars per day or longer in a rolling window start and end in the middle of a period: the whole periods to offer instead. */
+  _wholeTip() {
+    if (this._spanMode() !== 'rolling' || !this._isTime() || !this._hasBars()) return null;
+    const ms = parseDuration(this._val('hours_to_show'));
+    if (!ms) return null;
+    const p = this._val('period');
+    const unit = p && p !== 'auto' ? p : autoPeriod(ms, true);
+    if (!['day', 'week', 'month', 'year'].includes(unit)) return null;
+    return { unit, n: Math.max(1, Math.round(ms / UNIT_MS[unit])) };
+  }
+
   _emit() {
     const cfg = this._c;
     if (Array.isArray(cfg.entities)) cfg.entities = cfg.entities.filter(Boolean);
@@ -293,7 +350,8 @@ class NightGraphCardEditor extends HTMLElement {
     // on/off kept as true/false, like before it had more choices
     if (p === 'show.min_max' && (v === 'true' || v === 'false')) v = v === 'true';
     if (v === '__new' && /^entities\.\d+\.axis$/.test(p)) v = this._newAxisName(+p.split('.')[1]);
-    if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
+    if (/^__/.test(p)) this._setSpan(p, v);
+    else if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
       // still default: keep config tidy
     } else {
       setPath(this._c, p, v);
@@ -368,6 +426,13 @@ class NightGraphCardEditor extends HTMLElement {
         this._emit();
         this._render();
         return;
+      case 'whole':
+        Object.assign(c, wholeSpanConfig(el.dataset.v, +el.dataset.n, true));
+        delete c.span;
+        this._spanOwn = false;
+        this._emit();
+        this._render();
+        return;
       case 'toggle':
         if (this._open.has(i)) this._open.delete(i); else this._open.add(i);
         this._render();
@@ -437,7 +502,7 @@ class NightGraphCardEditor extends HTMLElement {
   /* ------------------------------ fields ------------------------------- */
 
   _field(f) {
-    const v = this._val(f.p);
+    const v = 'v' in f ? f.v : this._val(f.p);
     const rr = f.rr ? ' data-rr="1"' : '';
     const cls = f.full ? 'f full' : 'f';
     const help = f.h ? `<small>${esc(f.h)}</small>` : '';
@@ -534,7 +599,8 @@ class NightGraphCardEditor extends HTMLElement {
     const usesRange = type !== 'gauge' && !(['pie', 'donut'].includes(type) && !this._stats());
     const back = parseDuration(this._val('hours_to_show'));
     const hours = back ? back / HOUR : null;
-    const span = this._val('span');
+    const span = this._spanMode();
+    const whole = span === '__whole' ? wholeSpan(this._c.start, this._c.end) : null;
     const presets = [[1, '1h'], [6, '6h'], [12, '12h'], [24, '24h'], [48, '2d'], [168, '7d'], [720, '30d'], [2160, '90d'], [8760, '1y']];
     let html = `<div class="types">${Object.keys(TYPE_LABELS).map((t) => `
       <button class="tile${t === type ? ' on' : ''}" data-act="type" data-v="${t}"><svg viewBox="0 0 24 24">${ICONS[t]}</svg>${TYPE_LABELS[t]}</button>`).join('')}</div>`;
@@ -544,12 +610,22 @@ class NightGraphCardEditor extends HTMLElement {
     if (usesRange) {
       html += '<div class="h">Time range</div>';
       html += this._fields([
-        { p: 'span', l: 'Period', t: 'select', o: OPT.span, rr: true },
+        { p: '__span', v: span, l: 'Period', t: 'select', o: OPT.span, rr: true },
+        ...(whole ? [
+          { p: '__whole.n', v: whole.n, l: 'Whole periods back', t: 'number', min: whole.current ? 0 : 1, step: 1, rr: true },
+          { p: '__whole.unit', v: whole.unit, l: 'Unit', t: 'select', o: OPT.whole_unit, rr: true },
+          { p: '__whole.current', v: whole.current, l: `Include the current ${whole.unit}`, t: 'bool', rr: true },
+        ] : []),
+        { p: 'start', l: 'Start', t: 'text', ph: 'e.g. today - 7d', if: () => span === '__own', rr: true, h: 'today, yesterday, this_week, last_month…, now, or a date like 2026-12-01. Add or take away time: today - 7d, now - 36h. A time of day: today 06:00.' },
+        { p: 'end', l: 'End', t: 'text', ph: 'end of today', if: () => span === '__own', rr: true, h: 'Same words. A whole period counts to its end: today is midnight tonight.' },
         { p: 'hours_to_show', l: 'Time to show', t: 'text', ph: 'e.g. 24, 90min, 2h, 3d', if: () => span === 'rolling', rr: true, h: 'Hours, or a duration like 10min, 2h, 3d. 0 shows only future values (needs "Show future values").' },
       ]);
       if (span === 'rolling') {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
       }
+      if (span === '__whole' || span === '__own') html += this._spanPreview();
+      const tip = this._wholeTip();
+      if (tip) html += `<p class="hint">The first and last bars only cover part of a ${tip.unit} in a rolling window.</p><div class="chips"><button class="chip" data-act="whole" data-v="${tip.unit}" data-n="${tip.n}">Use whole ${tip.unit}s</button></div>`;
       if (time) {
         html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, avg last_month', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. avg last_month or avg 8w: the usual value at each time, from the long-term statistics. Lists (like a price list) are compared when the sensor\'s own value is the list\'s value now.' }]);
         const cur = Array.isArray(this._c.compare) ? this._c.compare.join(', ') : String(this._c.compare ?? '');

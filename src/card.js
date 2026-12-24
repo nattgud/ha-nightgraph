@@ -205,6 +205,7 @@ class NightGraphCard extends HTMLElement {
     c.brush = br === true ? { enabled: true } : br && typeof br === 'object' && br.enabled !== false ? { ...br, enabled: true } : { enabled: false };
     if (c.brush.enabled && !['line', 'area', 'bar', undefined].includes(c.chart_type)) c.brush.enabled = false;
     this._brushInit = false;
+    this._spanWarned = false;
     this._config = c;
     this._hiddenRuntime.clear();
     this._listOk = new Set();
@@ -334,8 +335,10 @@ class NightGraphCard extends HTMLElement {
     const c = this._config;
     const now = Date.now();
     const sod = startOfDay(now);
+    const own = this._ownSpan(now);
     let r;
-    switch (c.span) {
+    if (own) r = [own.start, own.end];
+    else switch (c.span) {
       case 'today': r = [sod, addUnit(sod, 'day')]; break;
       case 'yesterday': r = [addUnit(sod, 'day', -1), sod]; break;
       case 'this_week': { const s = startOfWeek(now); r = [s, addUnit(s, 'week')]; break; }
@@ -350,9 +353,42 @@ class NightGraphCard extends HTMLElement {
     if (ahead > 0) r = [r[0], Math.max(r[1], now + ahead)];
     if (this._kind() === 'heatmap') {
       // whole days only
-      r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' ? addUnit(sod, 'day') : r[1])];
+      r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' && !own ? addUnit(sod, 'day') : r[1])];
     }
     return r;
+  }
+
+  /** The span set with start / end, which goes before span and hours_to_show. Null without one. */
+  _ownSpan(now = Date.now()) {
+    const c = this._config;
+    if (c.start == null || c.start === '') return null;
+    const own = customSpan(c.start, c.end, now);
+    if (!own && !this._spanWarned) {
+      this._spanWarned = true;
+      // eslint-disable-next-line no-console
+      console.warn(`nightgraph-card: can't use start "${c.start}" with end "${c.end ?? ''}": showing span / hours_to_show instead`);
+    }
+    return own;
+  }
+
+  /** What the comparisons need to know about the span shown: {unit, n, back} for calendar periods, {backMs} for a rolling window. */
+  _spanInfo(range, now) {
+    const own = this._ownSpan(now);
+    const ahead = range[0] >= now - 1000;
+    if (own) {
+      if (own.unit) return own;
+      // by the clock on the wall, so a day stays a day when the clocks change
+      return { backMs: ahead && !own.movingEnd ? 0 : Math.round(toWall(own.movingEnd ? own.end : now) - toWall(own.start)) };
+    }
+    const span = this._config.span;
+    if (SPAN_UNIT[span]) return { unit: SPAN_UNIT[span], n: 1, back: /^(yesterday|last_)/.test(span) ? 1 : 0, backMs: 0 };
+    return { backMs: ahead ? 0 : this._backMs(now) };
+  }
+
+  /** How much later than its end a window that ends in the past will need before the next reload (ms). */
+  _endAhead(range, now) {
+    const own = this._ownSpan(now);
+    return own && own.movingEnd && range[1] < now ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
   }
 
   /** How far back a rolling window reaches (ms): hours_to_show as hours or a duration ("90min", "2h", "3d").
@@ -365,6 +401,8 @@ class NightGraphCard extends HTMLElement {
 
   /** Calendar periods (today, this week…) start at a fixed time: nothing before it is drawn. */
   _fixedStart() {
+    const own = this._ownSpan();
+    if (own) return !own.movingStart;
     return this._config.span !== 'rolling' && !!this._config.span;
   }
 
@@ -401,7 +439,7 @@ class NightGraphCard extends HTMLElement {
     const anyStats = c.entities.some((e) => this._usesStats(e));
     const interval = (+c.refresh_interval || (anyStats ? 300 : 3600)) * 1000;
     if (Date.now() - this._lastFetch >= interval) this._update(false, true);
-    else this._scheduleRender();
+    else this._update(false); // refetches when a new day, week… has begun, else only draws
   }
 
   async _update(configChanged, force) {
@@ -412,6 +450,7 @@ class NightGraphCard extends HTMLElement {
     this.$.title.textContent = c.title || '';
     const range = this._range();
     const unit = this._bucketUnit(range);
+    const own = this._ownSpan();
     const histEcs = c.entities.filter((e) => this._usesHistory(e));
     const statEcs = c.entities.filter((e) => this._usesStats(e));
     const key = JSON.stringify({
@@ -421,7 +460,8 @@ class NightGraphCard extends HTMLElement {
       span: c.span,
       hrs: c.hours_to_show,
       unit,
-      start: c.span === 'rolling' ? null : range[0],
+      start: own ? null : c.span === 'rolling' ? null : range[0],
+      own: own ? [c.start, c.end, own.movingStart ? null : own.start, own.movingEnd ? null : own.end] : undefined,
       fut: c.show_future,
       cmp: c.entities.map((e) => this._compares(e, range).map((x) => x.key)),
       k: this._kind(),
@@ -438,7 +478,8 @@ class NightGraphCard extends HTMLElement {
       // a little extra history before the window so lines enter from the left edge
       // (not for calendar periods: today must not start with yesterday's values)
       const fetchStart = range[0] - (this._kind() === 'heatmap' || this._fixedStart() ? 0 : Math.min(HOUR, (range[1] - range[0]) * 0.02));
-      const fetchEnd = Math.min(Date.now(), range[1]);
+      const until = range[1] + this._endAhead(range, Date.now());
+      const fetchEnd = Math.min(Date.now(), until);
       const jobs = [];
       const plain = [...new Set(histEcs.filter((e) => !e.attribute && !e.data_generator).map((e) => e.entity))];
       const withAttr = [...new Set(histEcs.filter((e) => e.attribute && !this._attrSeries(e)).map((e) => e.entity))];
@@ -451,7 +492,7 @@ class NightGraphCard extends HTMLElement {
       }
       const types = [...new Set(statEcs.map((e) => this._statType(e)))];
       const sp = statPeriod(unit === 'year' ? 'month' : unit);
-      jobs.push(statIds.length ? fetchStatistics(hass, statIds, range[0], range[1], sp, types) : Promise.resolve({}));
+      jobs.push(statIds.length ? fetchStatistics(hass, statIds, range[0], until, sp, types) : Promise.resolve({}));
       const cmpJob = this._fetchCompare(range, sp);
       const [hPlain, hAttr, stats] = await Promise.all(jobs);
       const compare = await cmpJob;
@@ -502,7 +543,7 @@ class NightGraphCard extends HTMLElement {
     const list = this._attrSeries(ec);
     if (list && !this._listIsState(ec)) return [];
     const now = Date.now();
-    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now)
+    return parseCompare(v, this._spanInfo(range, now), range[0], now)
       // averages come from the long-term statistics, which have no attributes
       .filter((cmp) => !cmp.avg || ((list || !ec.attribute) && this._avgPlan(ec, range)));
   }
@@ -550,8 +591,13 @@ class NightGraphCard extends HTMLElement {
    *  the size of each step and which statistic it uses. Null when the statistics have nothing comparable. */
   _avgPlan(ec, range) {
     const span = this._config.span;
-    const len = range[0] >= Date.now() - 1000 ? range[1] - range[0] : this._backMs(Date.now());
-    const cycle = this._fixedStart() && SPAN_UNIT[span] ? SPAN_UNIT[span] : len <= DAY ? 'day' : len <= 7 * DAY ? 'week' : len <= 31 * DAY ? 'month' : 'year';
+    const own = this._ownSpan();
+    const len = own ? own.end - own.start - HOUR // the hour when clocks go back
+      : range[0] >= Date.now() - 1000 ? range[1] - range[0] : this._backMs(Date.now());
+    const cycle = own && own.unit && own.unit !== 'hour' && own.n === 1 ? own.unit
+      // up to two weeks by weekday: a week and a day has no better match
+      : own && len > DAY && len <= 14 * DAY ? 'week'
+        : !own && this._fixedStart() && SPAN_UNIT[span] ? SPAN_UNIT[span] : len <= DAY ? 'day' : len <= 7 * DAY ? 'week' : len <= 31 * DAY ? 'month' : 'year';
     const bar = this._seriesType(ec) === 'bar';
     const stats = this._usesStats(ec);
     const shown = this._bucketUnit(range);
@@ -638,9 +684,10 @@ class NightGraphCard extends HTMLElement {
         }
         return;
       }
+      const own = this._ownSpan(now);
       const rolling = !this._fixedStart();
       // a rolling window moves on until the next reload: fetch what it will need
-      const ahead = rolling ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
+      const ahead = rolling || (own && own.movingEnd) ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
       const start = compareShift(cmp, range[0], -1) - (rolling ? Math.min(HOUR, (range[1] - range[0]) * 0.02) : 0);
       const end = Math.min(now, compareShift(cmp, range[1], -1) + ahead);
       const res = (out[cmp.key] = { history: {}, stats: {}, end });
@@ -839,7 +886,7 @@ class NightGraphCard extends HTMLElement {
       locale: (this._hass.locale && this._hass.locale.language) || this._hass.language || navigator.language,
       opt: c,
       start: range[0],
-      end: c.span === 'rolling' ? Math.max(now, range[1]) : range[1],
+      end: c.span === 'rolling' && !this._ownSpan(now) ? Math.max(now, range[1]) : range[1],
       series: [],
       donut: c.chart_type === 'donut',
       bucketMs: UNIT_MS[unit] || HOUR,
@@ -918,7 +965,7 @@ class NightGraphCard extends HTMLElement {
           ...s,
           id,
           compare: cmp.key,
-          name: `${s.name} (${compareLabel(cmp, c.span, model.locale)})`,
+          name: `${s.name} (${compareLabel(cmp, this._spanInfo(range, now), model.locale)})`,
           color: mixColor(model.theme.bg, s.color, [0.6, 0.45, 0.35][Math.min(j, 2)]),
           current: null,
           rawState: null,
@@ -979,11 +1026,16 @@ class NightGraphCard extends HTMLElement {
         if (this._fixedStart()) {
           const own = this._attrSeries(ec);
           const inside = pts.filter((p) => p[0] > range[0] || (own && p[0] === range[0]));
-          pts = inside.length || !pts.length ? inside : [[range[0], pts[pts.length - 1][1]]];
+          pts = inside.length || !pts.length || (!given && range[0] > now) ? inside : [[range[0], pts[pts.length - 1][1]]];
         } else if (range[0] >= now - 1000 && pts.length && pts[0][0] < range[0]) {
           // hours_to_show 0 (future only): nothing from the past, the chart starts with the value at now
           const i = binarySearch(pts, range[0]);
           pts = [[range[0], pts[i][1]]].concat(pts.slice(i + 1).filter((p) => p[0] > range[0]));
+        }
+        // own span that ends in the past: nothing after its end, the value then is held to the edge
+        if (now > range[1] && this._ownSpan()) {
+          pts = pts.filter((p) => p[0] <= range[1]);
+          if (pts.length && pts[pts.length - 1][1] != null && pts[pts.length - 1][0] < range[1]) pts.push([range[1], pts[pts.length - 1][1]]);
         }
         // extend the last known value to "now" so lines reach the right edge
         if (pts.length && now <= range[1] + 60e3 && pts[pts.length - 1][1] != null && pts[pts.length - 1][0] < now) {

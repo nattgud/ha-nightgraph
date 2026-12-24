@@ -136,6 +136,7 @@ entities:
 | `entities` | | List of entity ids, or objects (see below) |
 | `span` | `rolling` | `rolling`, `today`, `yesterday`, `this_week`, `last_week`, `this_month`, `last_month`, `this_year`. Calendar periods start exactly at their start: `today` draws no values from yesterday |
 | `hours_to_show` | `24` | Window length when `span: rolling`: hours (`24`, `0.5`) or a duration (`10min`, `2h`, `3d`, `1w`). `0` together with `show_future` shows only what lies ahead, nothing from before now |
+| `start`, `end` | | Your own time span, e.g. `start: today - 7d` with `end: today`. Goes before `span` and `hours_to_show`. See [Time spans](#time-spans) |
 | `show_future` | off | Reach past now to show future values, like forecasts and price lists. `auto` reaches as far as values exist. A duration such as `12h` or `2d` (or a number of hours) is a fixed time ahead. Works with every `span`. Sensors themselves still stop at now |
 | `compare` | off | Draw an earlier period on top of the one shown: `1d`, `7d`, `2w`, `1mo`, `1y`, `previous`, a date (`2026-12-01`), an average (`avg last_month`, `avg 8w`), or a list of them. Can be set per entity. See [Comparing periods](#comparing-periods) |
 | `now_line` | `true` | Draw a dashed "now" line when `show_future` is on |
@@ -207,6 +208,39 @@ entities:
 | `hide_in_legend` | Leave this entity out of the legend (it's still drawn) |
 | `hide_in_brush` | Leave this entity out of the brush overview (in the editor: *Appearance* → *Entities in the brush*) |
 
+### Time spans
+
+`span` and `hours_to_show` cover the common cases. With `start` and `end` you pick both edges yourself, and either can lie on a whole period:
+
+```yaml
+type: custom:nightgraph-card
+chart_type: bar
+start: today - 7d    # today and the 7 whole days before it: 8 bars
+end: today
+period: day
+entities:
+  - sensor.energy_heating
+```
+
+| To see | `start` | `end` |
+| --- | --- | --- |
+| Today and the 7 days before | `today - 7d` | `today` |
+| 7 days, today included | `today - 6d` | `today` |
+| The last 7 finished days | `today - 7d` | `yesterday` |
+| This week and the 3 before | `this_week - 3w` | `this_week` |
+| 12 months, this one included | `this_month - 11mo` | `this_month` |
+| From midnight yesterday until now | `yesterday` | `now` |
+| Today between 06:00 and 22:00 | `today 06:00` | `today 22:00` |
+| From a fixed date | `2026-12-01` | `today` |
+
+- **Words:** `today`, `yesterday`, `tomorrow`, `now`, a date, and `this_`, `last_` or `next_` with `hour`, `week`, `month` or `year`. Days can have a time of day.
+- **Whole periods:** `start` is the beginning of the period and `end` is its end, so `end: today` is midnight tonight. They follow the calendar, time zone and first day of the week in Home Assistant.
+- **Add or take away:** `min`, `h`, `d`, `w`, `mo`, `y`, e.g. `now - 36h`.
+- **`end` can be left out:** it is then the end of today, or now when `start` counts from `now`. `end` needs a `start`.
+- A span that can't be read is ignored, with a warning in the browser console.
+
+**Bars per day** in a rolling window (`hours_to_show: 7d`) start in the middle of a day, so the first bar is incomplete and today's bar may lie outside the chart just after midnight. Use `start: today - 7d` instead. In the editor, choose *Period* → *Whole periods*.
+
 ### Comparing periods
 
 `compare` draws the same sensors from an earlier period on the same time axis, so yesterday's 14:00 is at today's 14:00. The comparison is paler and dashed, has its own name in the legend and tooltip ("Outdoor (yesterday)"), and covers the whole period, also the hours that haven't happened yet.
@@ -222,7 +256,7 @@ entities:
 ```
 
 - `1d`, `7d`, `2w`, `1mo`, `1y`: that far back. Durations like `12h` work too.
-- `previous`: the period before the one shown, e.g. last week with `span: this_week`.
+- `previous`: the period before the one shown, e.g. last week with `span: this_week`. With `start` and `end` it goes back as many whole periods as the chart covers.
 - `2026-12-01`: that day, or the week, month or year it belongs to when the chart shows one.
 - `avg last_month` (or `last_week`, `last_year`): the average of that calendar period, see below.
 - `avg 30d`, `avg 8w`, `avg 6mo`, `avg 1y`: the average of that long before the period shown.
@@ -235,7 +269,7 @@ entities:
 | `span: this_week` | Per weekday and hour over all weeks: Tuesday 14:00 against a usual Tuesday 14:00 |
 | Daily bars with `span: this_week` | Per weekday: Tuesday's bar against a usual Tuesday |
 
-Averages always come from the long-term statistics, also when the chart shows history, so the sensor needs a `state_class`. They follow the chart's resolution, but are never finer than one hour. Meters drawn as bars are compared by usage, not by reading. Rolling windows work the same way: up to 24 hours are averaged per hour of the day, up to 7 days per weekday and hour.
+Averages always come from the long-term statistics, also when the chart shows history, so the sensor needs a `state_class`. They follow the chart's resolution, but are never finer than one hour. Meters drawn as bars are compared by usage, not by reading. Rolling windows work the same way: up to 24 hours are averaged per hour of the day, up to 7 days per weekday and hour (up to 14 days with `start` and `end`).
 
 It works for line, area, bar and sparkline charts. Bars are drawn next to each other, and stacked bars get one stack per period. Home Assistant keeps about 10 days of history by default. Further back, the hourly long-term statistics are used, for sensors that have them.
 

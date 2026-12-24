@@ -1,7 +1,7 @@
-/*! NightGraph v1.9.4 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
+/*! NightGraph v1.9.5 — canvas charts for Home Assistant. MIT License. https://github.com/nattgud/ha-nightgraph */
 (() => {
 'use strict';
-const NG_VERSION = '1.9.4';
+const NG_VERSION = '1.9.5';
 // ---- util.js ----
 /* ---------------------------------------------------------------------------
  * util.js — colors, numbers, time, ticks, small helpers. No dependencies.
@@ -180,16 +180,132 @@ function parseDuration(v) {
   return n > 0 ? n * mult : null;
 }
 
+/* ---- own time spans (start / end: today - 7d, this_month, now - 36h, 2026-12-01, today 06:00) ---- */
+
+const SPAN_WORDS = {
+  this_hour: ['hour', 0], last_hour: ['hour', -1], next_hour: ['hour', 1],
+  today: ['day', 0], yesterday: ['day', -1], tomorrow: ['day', 1],
+  this_week: ['week', 0], last_week: ['week', -1], next_week: ['week', 1],
+  this_month: ['month', 0], last_month: ['month', -1], next_month: ['month', 1],
+  this_year: ['year', 0], last_year: ['year', -1], next_year: ['year', 1],
+};
+
+/** Read one edge of a span: a word, a date or now, a time of day if wanted, then + / - any number of durations.
+ *  A whole period counts from its beginning as `start` and to its end as `end`.
+ *  Returns {t, unit, moving}: unit is the period it names, moving is true when it follows the clock. Null when unknown. */
+function parseEdge(v, isEnd, now) {
+  let s = (v instanceof Date ? v.toISOString() : String(v == null ? '' : v)).trim().toLowerCase();
+  // YAML turns a bare date into midnight UTC: that is the date itself
+  s = s.replace(/^(\d{4}-\d{1,2}-\d{1,2})t00:00:00(?:\.0+)?z$/, '$1');
+  let unit = null;
+  let whole = true;
+  let t;
+  let rest;
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/);
+  if (m) {
+    unit = 'day';
+    t = wallTime(+m[1], +m[2] - 1, +m[3]);
+    rest = s.slice(m[0].length);
+  } else {
+    m = s.match(/^(now|today|yesterday|tomorrow|(?:this|last|next)[\s_]+(?:hour|week|month|year))(?![a-z])/);
+    if (!m) return null;
+    rest = s.slice(m[0].length);
+    const w = SPAN_WORDS[m[1].replace(/\s+/g, '_')];
+    if (w) {
+      unit = w[0];
+      t = floorUnit(now, unit);
+      if (w[1]) t = addUnit(t, unit, w[1]);
+    } else {
+      t = now;
+      whole = false;
+    }
+  }
+  const tod = unit === 'day' && rest.match(/^(?:t|\s+)(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?z?/);
+  if (tod) {
+    if (+tod[1] > 24 || +tod[2] > 59) return null;
+    const p = wallParts(t);
+    t = wallTime(p.y, p.mo, p.d, +tod[1], +tod[2], +(tod[3] || 0));
+    rest = rest.slice(tod[0].length);
+    whole = false;
+  }
+  const step = /^\s*([+-])\s*(\d+(?:\.\d+)?)\s*(seconds?|sec|s|minutes?|min|m|hours?|h|days?|d|weeks?|w|months?|mo|years?|y)(?![a-z])/;
+  while (rest.trim()) {
+    const o = rest.match(step);
+    if (!o) return null;
+    rest = rest.slice(o[0].length);
+    const n = (o[1] === '-' ? -1 : 1) * +o[2];
+    const u = o[3];
+    const cal = /^mo/.test(u) ? 'month' : u[0] === 'y' ? 'year' : u[0] === 'w' ? 'week' : u[0] === 'd' ? 'day' : null;
+    if (cal && Number.isInteger(n)) {
+      const day = wallParts(t).d;
+      t = addUnit(t, cal, n);
+      // a month back from the 31st: the last day of a shorter month
+      if ((cal === 'month' || cal === 'year') && wallParts(t).d !== day) t = addUnit(t, 'day', -wallParts(t).d);
+    } else t += n * (cal ? UNIT_MS[cal] : u[0] === 's' ? 1000 : u[0] === 'm' ? MIN : HOUR);
+  }
+  if (isEnd && whole) t = addUnit(t, unit);
+  return isFinite(t) ? { t, unit, moving: !unit } : null;
+}
+
+/** The span from `start` to `end`, or null when there is none (or it can't be read).
+ *  unit and n: how many whole periods it covers, counted in the periods `start` names (n lengths back is the previous span);
+ *  back: how many periods ago a single period lies. */
+function customSpan(start, end, now) {
+  if (start == null || start === '') return null;
+  const a = parseEdge(start, false, now);
+  if (!a) return null;
+  let b;
+  if (end == null || end === '') {
+    b = parseEdge(a.moving ? 'now' : 'today', true, now);
+    if (b.t <= a.t && a.unit) b = { t: addUnit(floorUnit(a.t, a.unit), a.unit), unit: a.unit, moving: false };
+  } else b = parseEdge(end, true, now);
+  if (!b || b.t - a.t < 1000) return null;
+  const r = { start: a.t, end: b.t, unit: a.unit, n: 1, back: 0, movingStart: a.moving, movingEnd: b.moving };
+  if (!a.unit) return r;
+  r.n = Math.max(1, Math.floor(((b.t - a.t) / UNIT_MS[a.unit]) * 0.97));
+  while (r.n < 1e5 && addUnit(a.t, a.unit, r.n) < b.t) r.n++;
+  if (r.n === 1) {
+    const x = wallParts(a.t);
+    const y = wallParts(now);
+    r.back = Math.max(0, a.unit === 'year' ? y.y - x.y
+      : a.unit === 'month' ? (y.y - x.y) * 12 + y.mo - x.mo
+        : Math.round((toWall(floorUnit(now, a.unit)) - toWall(floorUnit(a.t, a.unit))) / UNIT_MS[a.unit]));
+  }
+  return r;
+}
+
+/** The simple form of a span, as the editor shows it: n whole periods back, with or without the current one. */
+const WHOLE_UNITS = { hour: ['this_hour', 'last_hour', 'h'], day: ['today', 'yesterday', 'd'], week: ['this_week', 'last_week', 'w'], month: ['this_month', 'last_month', 'mo'], year: ['this_year', 'last_year', 'y'] };
+function wholeSpan(start, end) {
+  const s = String(start == null ? '' : start).trim().toLowerCase();
+  const e = String(end == null || end === '' ? 'today' : end).trim().toLowerCase();
+  for (const [unit, [cur, last, u]] of Object.entries(WHOLE_UNITS)) {
+    const m = s.match(new RegExp(`^${cur}(?:\\s*-\\s*(\\d+)\\s*${u})?$`));
+    if (m && (e === cur || e === last)) {
+      const n = +(m[1] || 0);
+      return n || e === cur ? { unit, n, current: e === cur } : null;
+    }
+  }
+  return null;
+}
+function wholeSpanConfig(unit, n, current) {
+  const [cur, last, u] = WHOLE_UNITS[unit] || WHOLE_UNITS.day;
+  const k = Math.max(current ? 0 : 1, Math.round(n) || 0);
+  return { start: k ? `${cur} - ${k}${u}` : cur, end: current ? cur : last };
+}
+
 /* ---- comparison periods (compare: 1d, 7d, 1y, previous, 2026-12-01, or a list) ---- */
 
 const SPAN_UNIT = { today: 'day', yesterday: 'day', this_week: 'week', last_week: 'week', this_month: 'month', last_month: 'month', this_year: 'year' };
 
 /** The comparisons a config value asks for, as [{unit, n, key, date}]: each lies n units before the period shown.
- *  `start` is when that period starts, `backMs` the length of a rolling one. Unknown values are left out. */
-function parseCompare(v, span, start, backMs, now) {
+ *  `sp` describes the span shown: {unit, n} for calendar periods, {backMs} for a rolling one; `start` is when it starts.
+ *  Unknown values are left out. */
+function parseCompare(v, sp, start, now) {
   if (v == null || v === false || v === '') return [];
   const list = (Array.isArray(v) ? v : [v]).flatMap((x) => (typeof x === 'string' ? x.split(',') : [x]));
-  const cal = SPAN_UNIT[span];
+  const cal = sp.unit === 'hour' ? 'day' : sp.unit;
+  const backMs = sp.backMs;
   const out = [];
   for (const raw of list) {
     let c = null;
@@ -203,7 +319,8 @@ function parseCompare(v, span, start, backMs, now) {
     }
     const cm = t.match(/^-?(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
     if (t === 'true' || t === 'previous') {
-      if (cal) c = { unit: cal, n: 1 };
+      if (sp.unit === 'hour') c = { unit: 'ms', n: sp.n * HOUR };
+      else if (cal) c = { unit: cal, n: sp.n };
       else if (!backMs) c = { unit: 'day', n: 1 };
       else c = backMs % DAY === 0 ? { unit: 'day', n: backMs / DAY } : { unit: 'ms', n: backMs };
     } else if (date) {
@@ -279,10 +396,10 @@ function compareShift(cmp, t, dir = 1) {
 }
 
 /** "yesterday", "7 days ago", "last month" or a date, in the user's language. */
-function compareLabel(cmp, span, locale) {
+function compareLabel(cmp, sp, locale) {
   if (cmp.avg) {
     const word = AVG_WORD[String(locale).slice(0, 2).toLowerCase()] || 'ø';
-    if (!cmp.n) return `${word} ${compareLabel({ unit: cmp.unit, n: 1 }, '', locale)}`;
+    if (!cmp.n) return `${word} ${compareLabel({ unit: cmp.unit, n: 1 }, {}, locale)}`;
     const o = { style: 'unit', unit: cmp.unit, unitDisplay: 'long' };
     try { return `${word} ${new Intl.NumberFormat(locale, o).format(cmp.n)}`; } catch (e) { return `${word} ${new Intl.NumberFormat('en', o).format(cmp.n)}`; }
   }
@@ -290,7 +407,7 @@ function compareLabel(cmp, span, locale) {
   let { unit, n } = cmp;
   if (unit === 'ms') [unit, n] = n % HOUR === 0 ? ['hour', n / HOUR] : n >= MIN ? ['minute', Math.round(n / MIN)] : ['second', Math.round(n / 1000)];
   // counted from now: a day before yesterday is two days ago
-  if (/^(yesterday|last_)/.test(span || '') && SPAN_UNIT[span] === unit) n += 1;
+  if (sp.back && sp.unit === unit) n += sp.back;
   const opts = { numeric: 'auto' };
   let f;
   try { f = new Intl.RelativeTimeFormat(locale, opts); } catch (e) { f = new Intl.RelativeTimeFormat('en', opts); }
@@ -3433,6 +3550,7 @@ class NightGraphCard extends HTMLElement {
     c.brush = br === true ? { enabled: true } : br && typeof br === 'object' && br.enabled !== false ? { ...br, enabled: true } : { enabled: false };
     if (c.brush.enabled && !['line', 'area', 'bar', undefined].includes(c.chart_type)) c.brush.enabled = false;
     this._brushInit = false;
+    this._spanWarned = false;
     this._config = c;
     this._hiddenRuntime.clear();
     this._listOk = new Set();
@@ -3562,8 +3680,10 @@ class NightGraphCard extends HTMLElement {
     const c = this._config;
     const now = Date.now();
     const sod = startOfDay(now);
+    const own = this._ownSpan(now);
     let r;
-    switch (c.span) {
+    if (own) r = [own.start, own.end];
+    else switch (c.span) {
       case 'today': r = [sod, addUnit(sod, 'day')]; break;
       case 'yesterday': r = [addUnit(sod, 'day', -1), sod]; break;
       case 'this_week': { const s = startOfWeek(now); r = [s, addUnit(s, 'week')]; break; }
@@ -3578,9 +3698,42 @@ class NightGraphCard extends HTMLElement {
     if (ahead > 0) r = [r[0], Math.max(r[1], now + ahead)];
     if (this._kind() === 'heatmap') {
       // whole days only
-      r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' ? addUnit(sod, 'day') : r[1])];
+      r = [startOfDay(r[0]), Math.max(addUnit(startOfDay(r[0]), 'day'), c.span === 'rolling' && !own ? addUnit(sod, 'day') : r[1])];
     }
     return r;
+  }
+
+  /** The span set with start / end, which goes before span and hours_to_show. Null without one. */
+  _ownSpan(now = Date.now()) {
+    const c = this._config;
+    if (c.start == null || c.start === '') return null;
+    const own = customSpan(c.start, c.end, now);
+    if (!own && !this._spanWarned) {
+      this._spanWarned = true;
+      // eslint-disable-next-line no-console
+      console.warn(`nightgraph-card: can't use start "${c.start}" with end "${c.end ?? ''}": showing span / hours_to_show instead`);
+    }
+    return own;
+  }
+
+  /** What the comparisons need to know about the span shown: {unit, n, back} for calendar periods, {backMs} for a rolling window. */
+  _spanInfo(range, now) {
+    const own = this._ownSpan(now);
+    const ahead = range[0] >= now - 1000;
+    if (own) {
+      if (own.unit) return own;
+      // by the clock on the wall, so a day stays a day when the clocks change
+      return { backMs: ahead && !own.movingEnd ? 0 : Math.round(toWall(own.movingEnd ? own.end : now) - toWall(own.start)) };
+    }
+    const span = this._config.span;
+    if (SPAN_UNIT[span]) return { unit: SPAN_UNIT[span], n: 1, back: /^(yesterday|last_)/.test(span) ? 1 : 0, backMs: 0 };
+    return { backMs: ahead ? 0 : this._backMs(now) };
+  }
+
+  /** How much later than its end a window that ends in the past will need before the next reload (ms). */
+  _endAhead(range, now) {
+    const own = this._ownSpan(now);
+    return own && own.movingEnd && range[1] < now ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
   }
 
   /** How far back a rolling window reaches (ms): hours_to_show as hours or a duration ("90min", "2h", "3d").
@@ -3593,6 +3746,8 @@ class NightGraphCard extends HTMLElement {
 
   /** Calendar periods (today, this week…) start at a fixed time: nothing before it is drawn. */
   _fixedStart() {
+    const own = this._ownSpan();
+    if (own) return !own.movingStart;
     return this._config.span !== 'rolling' && !!this._config.span;
   }
 
@@ -3629,7 +3784,7 @@ class NightGraphCard extends HTMLElement {
     const anyStats = c.entities.some((e) => this._usesStats(e));
     const interval = (+c.refresh_interval || (anyStats ? 300 : 3600)) * 1000;
     if (Date.now() - this._lastFetch >= interval) this._update(false, true);
-    else this._scheduleRender();
+    else this._update(false); // refetches when a new day, week… has begun, else only draws
   }
 
   async _update(configChanged, force) {
@@ -3640,6 +3795,7 @@ class NightGraphCard extends HTMLElement {
     this.$.title.textContent = c.title || '';
     const range = this._range();
     const unit = this._bucketUnit(range);
+    const own = this._ownSpan();
     const histEcs = c.entities.filter((e) => this._usesHistory(e));
     const statEcs = c.entities.filter((e) => this._usesStats(e));
     const key = JSON.stringify({
@@ -3649,7 +3805,8 @@ class NightGraphCard extends HTMLElement {
       span: c.span,
       hrs: c.hours_to_show,
       unit,
-      start: c.span === 'rolling' ? null : range[0],
+      start: own ? null : c.span === 'rolling' ? null : range[0],
+      own: own ? [c.start, c.end, own.movingStart ? null : own.start, own.movingEnd ? null : own.end] : undefined,
       fut: c.show_future,
       cmp: c.entities.map((e) => this._compares(e, range).map((x) => x.key)),
       k: this._kind(),
@@ -3666,7 +3823,8 @@ class NightGraphCard extends HTMLElement {
       // a little extra history before the window so lines enter from the left edge
       // (not for calendar periods: today must not start with yesterday's values)
       const fetchStart = range[0] - (this._kind() === 'heatmap' || this._fixedStart() ? 0 : Math.min(HOUR, (range[1] - range[0]) * 0.02));
-      const fetchEnd = Math.min(Date.now(), range[1]);
+      const until = range[1] + this._endAhead(range, Date.now());
+      const fetchEnd = Math.min(Date.now(), until);
       const jobs = [];
       const plain = [...new Set(histEcs.filter((e) => !e.attribute && !e.data_generator).map((e) => e.entity))];
       const withAttr = [...new Set(histEcs.filter((e) => e.attribute && !this._attrSeries(e)).map((e) => e.entity))];
@@ -3679,7 +3837,7 @@ class NightGraphCard extends HTMLElement {
       }
       const types = [...new Set(statEcs.map((e) => this._statType(e)))];
       const sp = statPeriod(unit === 'year' ? 'month' : unit);
-      jobs.push(statIds.length ? fetchStatistics(hass, statIds, range[0], range[1], sp, types) : Promise.resolve({}));
+      jobs.push(statIds.length ? fetchStatistics(hass, statIds, range[0], until, sp, types) : Promise.resolve({}));
       const cmpJob = this._fetchCompare(range, sp);
       const [hPlain, hAttr, stats] = await Promise.all(jobs);
       const compare = await cmpJob;
@@ -3730,7 +3888,7 @@ class NightGraphCard extends HTMLElement {
     const list = this._attrSeries(ec);
     if (list && !this._listIsState(ec)) return [];
     const now = Date.now();
-    return parseCompare(v, c.span, range[0], range[0] >= now - 1000 ? 0 : this._backMs(now), now)
+    return parseCompare(v, this._spanInfo(range, now), range[0], now)
       // averages come from the long-term statistics, which have no attributes
       .filter((cmp) => !cmp.avg || ((list || !ec.attribute) && this._avgPlan(ec, range)));
   }
@@ -3778,8 +3936,13 @@ class NightGraphCard extends HTMLElement {
    *  the size of each step and which statistic it uses. Null when the statistics have nothing comparable. */
   _avgPlan(ec, range) {
     const span = this._config.span;
-    const len = range[0] >= Date.now() - 1000 ? range[1] - range[0] : this._backMs(Date.now());
-    const cycle = this._fixedStart() && SPAN_UNIT[span] ? SPAN_UNIT[span] : len <= DAY ? 'day' : len <= 7 * DAY ? 'week' : len <= 31 * DAY ? 'month' : 'year';
+    const own = this._ownSpan();
+    const len = own ? own.end - own.start - HOUR // the hour when clocks go back
+      : range[0] >= Date.now() - 1000 ? range[1] - range[0] : this._backMs(Date.now());
+    const cycle = own && own.unit && own.unit !== 'hour' && own.n === 1 ? own.unit
+      // up to two weeks by weekday: a week and a day has no better match
+      : own && len > DAY && len <= 14 * DAY ? 'week'
+        : !own && this._fixedStart() && SPAN_UNIT[span] ? SPAN_UNIT[span] : len <= DAY ? 'day' : len <= 7 * DAY ? 'week' : len <= 31 * DAY ? 'month' : 'year';
     const bar = this._seriesType(ec) === 'bar';
     const stats = this._usesStats(ec);
     const shown = this._bucketUnit(range);
@@ -3866,9 +4029,10 @@ class NightGraphCard extends HTMLElement {
         }
         return;
       }
+      const own = this._ownSpan(now);
       const rolling = !this._fixedStart();
       // a rolling window moves on until the next reload: fetch what it will need
-      const ahead = rolling ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
+      const ahead = rolling || (own && own.movingEnd) ? (+this._config.refresh_interval || 3600) * 1000 + 10 * MIN : 0;
       const start = compareShift(cmp, range[0], -1) - (rolling ? Math.min(HOUR, (range[1] - range[0]) * 0.02) : 0);
       const end = Math.min(now, compareShift(cmp, range[1], -1) + ahead);
       const res = (out[cmp.key] = { history: {}, stats: {}, end });
@@ -4067,7 +4231,7 @@ class NightGraphCard extends HTMLElement {
       locale: (this._hass.locale && this._hass.locale.language) || this._hass.language || navigator.language,
       opt: c,
       start: range[0],
-      end: c.span === 'rolling' ? Math.max(now, range[1]) : range[1],
+      end: c.span === 'rolling' && !this._ownSpan(now) ? Math.max(now, range[1]) : range[1],
       series: [],
       donut: c.chart_type === 'donut',
       bucketMs: UNIT_MS[unit] || HOUR,
@@ -4146,7 +4310,7 @@ class NightGraphCard extends HTMLElement {
           ...s,
           id,
           compare: cmp.key,
-          name: `${s.name} (${compareLabel(cmp, c.span, model.locale)})`,
+          name: `${s.name} (${compareLabel(cmp, this._spanInfo(range, now), model.locale)})`,
           color: mixColor(model.theme.bg, s.color, [0.6, 0.45, 0.35][Math.min(j, 2)]),
           current: null,
           rawState: null,
@@ -4207,11 +4371,16 @@ class NightGraphCard extends HTMLElement {
         if (this._fixedStart()) {
           const own = this._attrSeries(ec);
           const inside = pts.filter((p) => p[0] > range[0] || (own && p[0] === range[0]));
-          pts = inside.length || !pts.length ? inside : [[range[0], pts[pts.length - 1][1]]];
+          pts = inside.length || !pts.length || (!given && range[0] > now) ? inside : [[range[0], pts[pts.length - 1][1]]];
         } else if (range[0] >= now - 1000 && pts.length && pts[0][0] < range[0]) {
           // hours_to_show 0 (future only): nothing from the past, the chart starts with the value at now
           const i = binarySearch(pts, range[0]);
           pts = [[range[0], pts[i][1]]].concat(pts.slice(i + 1).filter((p) => p[0] > range[0]));
+        }
+        // own span that ends in the past: nothing after its end, the value then is held to the edge
+        if (now > range[1] && this._ownSpan()) {
+          pts = pts.filter((p) => p[0] <= range[1]);
+          if (pts.length && pts[pts.length - 1][1] != null && pts[pts.length - 1][0] < range[1]) pts.push([range[1], pts[pts.length - 1][1]]);
         }
         // extend the last known value to "now" so lines reach the right edge
         if (pts.length && now <= range[1] + 60e3 && pts[pts.length - 1][1] != null && pts[pts.length - 1][0] < now) {
@@ -4453,7 +4622,8 @@ return Object.entries(attributes)
   .map(([key, value]) => [today + parseFloat(key.slice(1)) * HOUR, value]);`;
 
 const OPT = {
-  span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year']],
+  span: [['rolling', 'Rolling window (hours)'], ['today', 'Today'], ['yesterday', 'Yesterday'], ['this_week', 'This week'], ['last_week', 'Last week'], ['this_month', 'This month'], ['last_month', 'Last month'], ['this_year', 'This year'], ['__whole', 'Whole periods (e.g. the last 7 days)'], ['__own', 'Custom start and end']],
+  whole_unit: [['hour', 'Hours'], ['day', 'Days'], ['week', 'Weeks'], ['month', 'Months'], ['year', 'Years']],
   source: [['history', 'History (recorder states)'], ['statistics', 'Long-term statistics']],
   period: [['auto', 'Auto'], ['5minute', '5 minutes'], ['15minute', '15 minutes'], ['hour', 'Hour'], ['day', 'Day'], ['week', 'Week'], ['month', 'Month'], ['year', 'Year']],
   stat_type: [['auto', 'Auto'], ['mean', 'Mean'], ['min', 'Min'], ['max', 'Max'], ['change', 'Change (consumption)'], ['sum', 'Sum (running total)'], ['state', 'State (meter reading)']],
@@ -4692,6 +4862,62 @@ class NightGraphCardEditor extends HTMLElement {
     return /^entities\./.test(p) ? undefined : getPath(DEFAULTS, p);
   }
 
+  /** Which kind of time range is set: a span name, '__whole' (n whole periods) or '__own' (start / end as text). */
+  _spanMode() {
+    const { start, end } = this._c;
+    if (start == null || start === '') return this._spanOwn ? '__own' : this._val('span');
+    return !this._spanOwn && wholeSpan(start, end) ? '__whole' : '__own';
+  }
+
+  /** The time range fields that aren't stored as they are shown. */
+  _setSpan(p, v) {
+    const c = this._c;
+    const w = wholeSpan(c.start, c.end) || { unit: 'day', n: 7, current: true };
+    if (p === '__span') {
+      this._spanOwn = v === '__own';
+      if (v === '__whole' || v === '__own') {
+        if (v === '__whole' || c.start == null || c.start === '') Object.assign(c, wholeSpanConfig(w.unit, w.n, w.current));
+        delete c.span;
+      } else {
+        delete c.start;
+        delete c.end;
+        setPath(c, 'span', v === DEFAULTS.span ? undefined : v);
+      }
+      return;
+    }
+    if (p === '__whole.unit') w.unit = v;
+    if (p === '__whole.n') w.n = v == null ? 7 : clamp(v, 0, 9999);
+    if (p === '__whole.current') w.current = !!v;
+    Object.assign(c, wholeSpanConfig(w.unit, w.n, w.current));
+  }
+
+  /** What start / end give right now, as text. */
+  _spanPreview() {
+    const { start, end } = this._c;
+    if (start == null || start === '') return '<p class="hint">Fill in a start.</p>';
+    const now = Date.now();
+    const r = customSpan(start, end, now);
+    if (!r) {
+      const bad = !parseEdge(start, false, now) ? `Can't read the start "${esc(start)}".`
+        : end != null && end !== '' && !parseEdge(end, true, now) ? `Can't read the end "${esc(end)}".` : 'The end must be after the start.';
+      return `<p class="hint">⚠ ${bad} Until then the chart shows its ordinary time range.</p>`;
+    }
+    const L = (this._hass && this._hass.locale && this._hass.locale.language) || (this._hass && this._hass.language) || navigator.language;
+    const f = dateFormat(L, { day: 'numeric', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit' });
+    return `<p class="hint">Shows now: ${esc(f.format(r.start))} – ${esc(f.format(r.end))}</p>`;
+  }
+
+  /** Bars per day or longer in a rolling window start and end in the middle of a period: the whole periods to offer instead. */
+  _wholeTip() {
+    if (this._spanMode() !== 'rolling' || !this._isTime() || !this._hasBars()) return null;
+    const ms = parseDuration(this._val('hours_to_show'));
+    if (!ms) return null;
+    const p = this._val('period');
+    const unit = p && p !== 'auto' ? p : autoPeriod(ms, true);
+    if (!['day', 'week', 'month', 'year'].includes(unit)) return null;
+    return { unit, n: Math.max(1, Math.round(ms / UNIT_MS[unit])) };
+  }
+
   _emit() {
     const cfg = this._c;
     if (Array.isArray(cfg.entities)) cfg.entities = cfg.entities.filter(Boolean);
@@ -4723,7 +4949,8 @@ class NightGraphCardEditor extends HTMLElement {
     // on/off kept as true/false, like before it had more choices
     if (p === 'show.min_max' && (v === 'true' || v === 'false')) v = v === 'true';
     if (v === '__new' && /^entities\.\d+\.axis$/.test(p)) v = this._newAxisName(+p.split('.')[1]);
-    if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
+    if (/^__/.test(p)) this._setSpan(p, v);
+    else if (!/^entities\.|^thresholds\./.test(p) && v !== undefined && JSON.stringify(v) === JSON.stringify(getPath(DEFAULTS, p)) && getPath(this._c, p) === undefined) {
       // still default: keep config tidy
     } else {
       setPath(this._c, p, v);
@@ -4798,6 +5025,13 @@ class NightGraphCardEditor extends HTMLElement {
         this._emit();
         this._render();
         return;
+      case 'whole':
+        Object.assign(c, wholeSpanConfig(el.dataset.v, +el.dataset.n, true));
+        delete c.span;
+        this._spanOwn = false;
+        this._emit();
+        this._render();
+        return;
       case 'toggle':
         if (this._open.has(i)) this._open.delete(i); else this._open.add(i);
         this._render();
@@ -4867,7 +5101,7 @@ class NightGraphCardEditor extends HTMLElement {
   /* ------------------------------ fields ------------------------------- */
 
   _field(f) {
-    const v = this._val(f.p);
+    const v = 'v' in f ? f.v : this._val(f.p);
     const rr = f.rr ? ' data-rr="1"' : '';
     const cls = f.full ? 'f full' : 'f';
     const help = f.h ? `<small>${esc(f.h)}</small>` : '';
@@ -4964,7 +5198,8 @@ class NightGraphCardEditor extends HTMLElement {
     const usesRange = type !== 'gauge' && !(['pie', 'donut'].includes(type) && !this._stats());
     const back = parseDuration(this._val('hours_to_show'));
     const hours = back ? back / HOUR : null;
-    const span = this._val('span');
+    const span = this._spanMode();
+    const whole = span === '__whole' ? wholeSpan(this._c.start, this._c.end) : null;
     const presets = [[1, '1h'], [6, '6h'], [12, '12h'], [24, '24h'], [48, '2d'], [168, '7d'], [720, '30d'], [2160, '90d'], [8760, '1y']];
     let html = `<div class="types">${Object.keys(TYPE_LABELS).map((t) => `
       <button class="tile${t === type ? ' on' : ''}" data-act="type" data-v="${t}"><svg viewBox="0 0 24 24">${ICONS[t]}</svg>${TYPE_LABELS[t]}</button>`).join('')}</div>`;
@@ -4974,12 +5209,22 @@ class NightGraphCardEditor extends HTMLElement {
     if (usesRange) {
       html += '<div class="h">Time range</div>';
       html += this._fields([
-        { p: 'span', l: 'Period', t: 'select', o: OPT.span, rr: true },
+        { p: '__span', v: span, l: 'Period', t: 'select', o: OPT.span, rr: true },
+        ...(whole ? [
+          { p: '__whole.n', v: whole.n, l: 'Whole periods back', t: 'number', min: whole.current ? 0 : 1, step: 1, rr: true },
+          { p: '__whole.unit', v: whole.unit, l: 'Unit', t: 'select', o: OPT.whole_unit, rr: true },
+          { p: '__whole.current', v: whole.current, l: `Include the current ${whole.unit}`, t: 'bool', rr: true },
+        ] : []),
+        { p: 'start', l: 'Start', t: 'text', ph: 'e.g. today - 7d', if: () => span === '__own', rr: true, h: 'today, yesterday, this_week, last_month…, now, or a date like 2026-12-01. Add or take away time: today - 7d, now - 36h. A time of day: today 06:00.' },
+        { p: 'end', l: 'End', t: 'text', ph: 'end of today', if: () => span === '__own', rr: true, h: 'Same words. A whole period counts to its end: today is midnight tonight.' },
         { p: 'hours_to_show', l: 'Time to show', t: 'text', ph: 'e.g. 24, 90min, 2h, 3d', if: () => span === 'rolling', rr: true, h: 'Hours, or a duration like 10min, 2h, 3d. 0 shows only future values (needs "Show future values").' },
       ]);
       if (span === 'rolling') {
         html += `<div class="chips">${presets.map(([h, l]) => `<button class="chip${h === hours ? ' on' : ''}" data-act="hours" data-v="${h}">${l}</button>`).join('')}</div>`;
       }
+      if (span === '__whole' || span === '__own') html += this._spanPreview();
+      const tip = this._wholeTip();
+      if (tip) html += `<p class="hint">The first and last bars only cover part of a ${tip.unit} in a rolling window.</p><div class="chips"><button class="chip" data-act="whole" data-v="${tip.unit}" data-n="${tip.n}">Use whole ${tip.unit}s</button></div>`;
       if (time) {
         html += this._fields([{ p: 'compare', l: 'Compare with', t: 'text', full: true, ph: 'e.g. 1d, 7d, 1y, previous, avg last_month', rr: true, h: 'Draws an earlier period on top, paler and dashed. Several: 1d, 7d. avg last_month or avg 8w: the usual value at each time, from the long-term statistics. Lists (like a price list) are compared when the sensor\'s own value is the list\'s value now.' }]);
         const cur = Array.isArray(this._c.compare) ? this._c.compare.join(', ') : String(this._c.compare ?? '');

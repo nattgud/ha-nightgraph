@@ -175,16 +175,132 @@ function parseDuration(v) {
   return n > 0 ? n * mult : null;
 }
 
+/* ---- own time spans (start / end: today - 7d, this_month, now - 36h, 2026-12-01, today 06:00) ---- */
+
+const SPAN_WORDS = {
+  this_hour: ['hour', 0], last_hour: ['hour', -1], next_hour: ['hour', 1],
+  today: ['day', 0], yesterday: ['day', -1], tomorrow: ['day', 1],
+  this_week: ['week', 0], last_week: ['week', -1], next_week: ['week', 1],
+  this_month: ['month', 0], last_month: ['month', -1], next_month: ['month', 1],
+  this_year: ['year', 0], last_year: ['year', -1], next_year: ['year', 1],
+};
+
+/** Read one edge of a span: a word, a date or now, a time of day if wanted, then + / - any number of durations.
+ *  A whole period counts from its beginning as `start` and to its end as `end`.
+ *  Returns {t, unit, moving}: unit is the period it names, moving is true when it follows the clock. Null when unknown. */
+function parseEdge(v, isEnd, now) {
+  let s = (v instanceof Date ? v.toISOString() : String(v == null ? '' : v)).trim().toLowerCase();
+  // YAML turns a bare date into midnight UTC: that is the date itself
+  s = s.replace(/^(\d{4}-\d{1,2}-\d{1,2})t00:00:00(?:\.0+)?z$/, '$1');
+  let unit = null;
+  let whole = true;
+  let t;
+  let rest;
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?!\d)/);
+  if (m) {
+    unit = 'day';
+    t = wallTime(+m[1], +m[2] - 1, +m[3]);
+    rest = s.slice(m[0].length);
+  } else {
+    m = s.match(/^(now|today|yesterday|tomorrow|(?:this|last|next)[\s_]+(?:hour|week|month|year))(?![a-z])/);
+    if (!m) return null;
+    rest = s.slice(m[0].length);
+    const w = SPAN_WORDS[m[1].replace(/\s+/g, '_')];
+    if (w) {
+      unit = w[0];
+      t = floorUnit(now, unit);
+      if (w[1]) t = addUnit(t, unit, w[1]);
+    } else {
+      t = now;
+      whole = false;
+    }
+  }
+  const tod = unit === 'day' && rest.match(/^(?:t|\s+)(\d{1,2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?z?/);
+  if (tod) {
+    if (+tod[1] > 24 || +tod[2] > 59) return null;
+    const p = wallParts(t);
+    t = wallTime(p.y, p.mo, p.d, +tod[1], +tod[2], +(tod[3] || 0));
+    rest = rest.slice(tod[0].length);
+    whole = false;
+  }
+  const step = /^\s*([+-])\s*(\d+(?:\.\d+)?)\s*(seconds?|sec|s|minutes?|min|m|hours?|h|days?|d|weeks?|w|months?|mo|years?|y)(?![a-z])/;
+  while (rest.trim()) {
+    const o = rest.match(step);
+    if (!o) return null;
+    rest = rest.slice(o[0].length);
+    const n = (o[1] === '-' ? -1 : 1) * +o[2];
+    const u = o[3];
+    const cal = /^mo/.test(u) ? 'month' : u[0] === 'y' ? 'year' : u[0] === 'w' ? 'week' : u[0] === 'd' ? 'day' : null;
+    if (cal && Number.isInteger(n)) {
+      const day = wallParts(t).d;
+      t = addUnit(t, cal, n);
+      // a month back from the 31st: the last day of a shorter month
+      if ((cal === 'month' || cal === 'year') && wallParts(t).d !== day) t = addUnit(t, 'day', -wallParts(t).d);
+    } else t += n * (cal ? UNIT_MS[cal] : u[0] === 's' ? 1000 : u[0] === 'm' ? MIN : HOUR);
+  }
+  if (isEnd && whole) t = addUnit(t, unit);
+  return isFinite(t) ? { t, unit, moving: !unit } : null;
+}
+
+/** The span from `start` to `end`, or null when there is none (or it can't be read).
+ *  unit and n: how many whole periods it covers, counted in the periods `start` names (n lengths back is the previous span);
+ *  back: how many periods ago a single period lies. */
+function customSpan(start, end, now) {
+  if (start == null || start === '') return null;
+  const a = parseEdge(start, false, now);
+  if (!a) return null;
+  let b;
+  if (end == null || end === '') {
+    b = parseEdge(a.moving ? 'now' : 'today', true, now);
+    if (b.t <= a.t && a.unit) b = { t: addUnit(floorUnit(a.t, a.unit), a.unit), unit: a.unit, moving: false };
+  } else b = parseEdge(end, true, now);
+  if (!b || b.t - a.t < 1000) return null;
+  const r = { start: a.t, end: b.t, unit: a.unit, n: 1, back: 0, movingStart: a.moving, movingEnd: b.moving };
+  if (!a.unit) return r;
+  r.n = Math.max(1, Math.floor(((b.t - a.t) / UNIT_MS[a.unit]) * 0.97));
+  while (r.n < 1e5 && addUnit(a.t, a.unit, r.n) < b.t) r.n++;
+  if (r.n === 1) {
+    const x = wallParts(a.t);
+    const y = wallParts(now);
+    r.back = Math.max(0, a.unit === 'year' ? y.y - x.y
+      : a.unit === 'month' ? (y.y - x.y) * 12 + y.mo - x.mo
+        : Math.round((toWall(floorUnit(now, a.unit)) - toWall(floorUnit(a.t, a.unit))) / UNIT_MS[a.unit]));
+  }
+  return r;
+}
+
+/** The simple form of a span, as the editor shows it: n whole periods back, with or without the current one. */
+const WHOLE_UNITS = { hour: ['this_hour', 'last_hour', 'h'], day: ['today', 'yesterday', 'd'], week: ['this_week', 'last_week', 'w'], month: ['this_month', 'last_month', 'mo'], year: ['this_year', 'last_year', 'y'] };
+function wholeSpan(start, end) {
+  const s = String(start == null ? '' : start).trim().toLowerCase();
+  const e = String(end == null || end === '' ? 'today' : end).trim().toLowerCase();
+  for (const [unit, [cur, last, u]] of Object.entries(WHOLE_UNITS)) {
+    const m = s.match(new RegExp(`^${cur}(?:\\s*-\\s*(\\d+)\\s*${u})?$`));
+    if (m && (e === cur || e === last)) {
+      const n = +(m[1] || 0);
+      return n || e === cur ? { unit, n, current: e === cur } : null;
+    }
+  }
+  return null;
+}
+function wholeSpanConfig(unit, n, current) {
+  const [cur, last, u] = WHOLE_UNITS[unit] || WHOLE_UNITS.day;
+  const k = Math.max(current ? 0 : 1, Math.round(n) || 0);
+  return { start: k ? `${cur} - ${k}${u}` : cur, end: current ? cur : last };
+}
+
 /* ---- comparison periods (compare: 1d, 7d, 1y, previous, 2026-12-01, or a list) ---- */
 
 const SPAN_UNIT = { today: 'day', yesterday: 'day', this_week: 'week', last_week: 'week', this_month: 'month', last_month: 'month', this_year: 'year' };
 
 /** The comparisons a config value asks for, as [{unit, n, key, date}]: each lies n units before the period shown.
- *  `start` is when that period starts, `backMs` the length of a rolling one. Unknown values are left out. */
-function parseCompare(v, span, start, backMs, now) {
+ *  `sp` describes the span shown: {unit, n} for calendar periods, {backMs} for a rolling one; `start` is when it starts.
+ *  Unknown values are left out. */
+function parseCompare(v, sp, start, now) {
   if (v == null || v === false || v === '') return [];
   const list = (Array.isArray(v) ? v : [v]).flatMap((x) => (typeof x === 'string' ? x.split(',') : [x]));
-  const cal = SPAN_UNIT[span];
+  const cal = sp.unit === 'hour' ? 'day' : sp.unit;
+  const backMs = sp.backMs;
   const out = [];
   for (const raw of list) {
     let c = null;
@@ -198,7 +314,8 @@ function parseCompare(v, span, start, backMs, now) {
     }
     const cm = t.match(/^-?(\d+)\s*(d|days?|w|weeks?|mo|months?|y|years?)$/);
     if (t === 'true' || t === 'previous') {
-      if (cal) c = { unit: cal, n: 1 };
+      if (sp.unit === 'hour') c = { unit: 'ms', n: sp.n * HOUR };
+      else if (cal) c = { unit: cal, n: sp.n };
       else if (!backMs) c = { unit: 'day', n: 1 };
       else c = backMs % DAY === 0 ? { unit: 'day', n: backMs / DAY } : { unit: 'ms', n: backMs };
     } else if (date) {
@@ -274,10 +391,10 @@ function compareShift(cmp, t, dir = 1) {
 }
 
 /** "yesterday", "7 days ago", "last month" or a date, in the user's language. */
-function compareLabel(cmp, span, locale) {
+function compareLabel(cmp, sp, locale) {
   if (cmp.avg) {
     const word = AVG_WORD[String(locale).slice(0, 2).toLowerCase()] || 'ø';
-    if (!cmp.n) return `${word} ${compareLabel({ unit: cmp.unit, n: 1 }, '', locale)}`;
+    if (!cmp.n) return `${word} ${compareLabel({ unit: cmp.unit, n: 1 }, {}, locale)}`;
     const o = { style: 'unit', unit: cmp.unit, unitDisplay: 'long' };
     try { return `${word} ${new Intl.NumberFormat(locale, o).format(cmp.n)}`; } catch (e) { return `${word} ${new Intl.NumberFormat('en', o).format(cmp.n)}`; }
   }
@@ -285,7 +402,7 @@ function compareLabel(cmp, span, locale) {
   let { unit, n } = cmp;
   if (unit === 'ms') [unit, n] = n % HOUR === 0 ? ['hour', n / HOUR] : n >= MIN ? ['minute', Math.round(n / MIN)] : ['second', Math.round(n / 1000)];
   // counted from now: a day before yesterday is two days ago
-  if (/^(yesterday|last_)/.test(span || '') && SPAN_UNIT[span] === unit) n += 1;
+  if (sp.back && sp.unit === unit) n += sp.back;
   const opts = { numeric: 'auto' };
   let f;
   try { f = new Intl.RelativeTimeFormat(locale, opts); } catch (e) { f = new Intl.RelativeTimeFormat('en', opts); }
